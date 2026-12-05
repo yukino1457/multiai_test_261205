@@ -1,0 +1,373 @@
+import json
+from concurrent.futures import Future
+from threading import Thread
+from contextlib import closing
+import sqlite3
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Query, UploadFile, File, Form
+from io import BytesIO
+from knowledge import extract
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from activity import ActivityRoute, current, now, persist, record_exception, target
+from staff import NO_MORE_INPUT, check_team, employee, exclusive, saved_team, store, team_candidates, turn
+from projects import PROJECTS, database, directory_lock, list_projects
+import task_results
+
+router=APIRouter(prefix="/api/projects/{project_id}/tasks/records",tags=["任务"],route_class=ActivityRoute)
+ROOTS="mode IN ('task','direct')"
+alerts_router=APIRouter(prefix="/api/task-alerts")
+STATUSES=("运行中","待派发","待确认","待补充资料","完成","中断","已取消","部分失败","失败")
+SUMMARY="""rowid AS cursor,id,employee,actor,mode,time,started,ended,status,material_policy,
+           COALESCE(title,substr(prompt,1,64)) AS title"""
+
+
+def participants(db,eid,mode,revision=None):
+    layout=saved_team(db)
+    if not layout["revision"] or (revision is not None and revision!=layout["revision"]):
+        raise HTTPException(409,"请返回组织架构设置，重新确认后派发。")
+    workers=check_team(layout,team_candidates(db))
+    if mode=="task":
+        if str(eid)!=layout["manager"] or not workers:
+            raise HTTPException(409,"派发团队任务需要当前架构的管理者和至少一名一般员工。")
+    elif layout["manager"] or str(eid) not in layout["workers"]:
+        raise HTTPException(409,"请选择手动派发架构中的一般员工。")
+    return workers
+
+
+def snapshot(person,workers,mode):
+    people=[person,*workers] if mode=="task" else [person]
+    return [{k:p[k] for k in ("id","name","role","position")} for p in people]
+
+
+def lookup(db,tid):
+    row=db.execute(f"SELECT * FROM staff_turns WHERE id=? AND {ROOTS}",(str(tid),)).fetchone()
+    if not row:
+        raise HTTPException(404,"项目任务不存在。")
+    return row
+
+
+def finish_cancel(db,tid,reason):
+    db.execute("""UPDATE staff_turns SET status='已取消',phase=NULL,ended=COALESCE(ended,?),reply=?,issue_reason=?
+        WHERE (id=? OR parent_id=?) AND status IN ('待派发','运行中','待确认','待补充资料','取消中')""",
+        (now(),reason,reason,str(tid),str(tid)))
+    db.execute("UPDATE task_permissions SET state='已取消' WHERE root=? AND state IN ('等待','允许')",(str(tid),))
+
+
+def recover(db,pid):
+    for legacy in db.execute("SELECT id,issue_reason FROM staff_turns WHERE status='取消中'").fetchall():
+        finish_cancel(db,legacy["id"],legacy["issue_reason"] or "任务已取消。")
+    # A live executor holds this SQLite lock for the whole turn, across processes.
+    actors=db.execute("""SELECT DISTINCT employee FROM staff_turns
+        WHERE status IN ('运行中','待确认','待补充资料') AND mode IN ('task','direct','subtask')""").fetchall()
+    for actor, in actors:
+        try:
+            with exclusive(pid,actor):
+                db.execute("""UPDATE staff_turns SET status='中断',phase=NULL,issue_reason='工作台执行进程已停止，未自动重试外部操作。',
+                    reply='工作台已停止，上次执行未完成。' WHERE employee=?
+                    AND mode IN ('task','direct','subtask') AND status IN ('运行中','待确认','待补充资料')""",(actor,))
+                db.execute("""UPDATE task_permissions SET state='已失效' WHERE state IN ('等待','允许') AND root IN
+                    (SELECT id FROM staff_turns WHERE employee=? AND status='中断')""",(actor,))
+        except HTTPException as exc:
+            if exc.status_code!=409:
+                raise
+
+
+@router.get("")
+def board(project_id:UUID,status:str="",before:int|None=Query(None,ge=1)):
+    if status and status not in STATUSES:
+        raise HTTPException(422,"未知的任务状态。")
+    with store(project_id) as db:
+        recover(db,project_id)
+        counts=dict.fromkeys(STATUSES,0)
+        counts.update(db.execute(f"SELECT status,COUNT(*) FROM staff_turns WHERE {ROOTS} GROUP BY status"))
+        filters=[ROOTS]
+        args=[]
+        if status:
+            filters.append("status=?")
+            args.append(status)
+        if before is not None:
+            filters.append("rowid<?")
+            args.append(before)
+        rows=db.execute(f"SELECT {SUMMARY} FROM staff_turns WHERE {' AND '.join(filters)} ORDER BY rowid DESC LIMIT 26",args).fetchall()
+        active=db.execute("""SELECT employee,actor,mode,phase,status,members,
+            COALESCE(title,substr(prompt,1,64)) AS title FROM staff_turns
+            WHERE mode IN ('task','direct','subtask') AND status IN ('运行中','待确认','待补充资料')""")
+        activities={}
+        waiting=set()
+        for r in active:
+            activities[r["employee"]]={"name":r["actor"],"phase":{"待确认":"等待权限确认","待补充资料":"等待用户补充资料"}.get(r["status"],r["phase"] or "正在执行"),"title":r["title"]}
+            waiting.update(p["id"] for p in json.loads(r["members"] or "[]"))
+        return {"counts":counts,"items":[dict(r) for r in rows[:25]],"more":len(rows)>25,
+                "activities":activities,"waiting":sorted(waiting-set(activities))}
+
+
+class Draft(BaseModel):
+    id:UUID
+    employee:UUID
+    title:str=Field(min_length=1,max_length=120)
+    text:str=Field(min_length=1,max_length=24000)
+    revision:int
+    shared_materials:bool=False
+
+
+@router.post("",summary="创建待派发任务",status_code=201)
+def create(project_id:UUID,value:Draft):
+    title,text=value.title.strip(),value.text.strip()
+    if not title or not text:
+        raise HTTPException(422,"请填写任务名称和任务要求。")
+    target(title)
+    with store(project_id) as db:
+        tid,eid=str(value.id),str(value.employee)
+        policy="shared" if value.shared_materials else "ask"
+        old=db.execute("SELECT * FROM staff_turns WHERE id=?",(tid,)).fetchone()
+        if old:
+            if old["mode"] not in ("task","direct") or (old["employee"],old["title"],old["prompt"])!=(eid,title,text):
+                raise HTTPException(409,"任务标识已使用。")
+            if old["status"]=="待派发" and old["material_policy"]!=policy:
+                raise HTTPException(409,"该任务已保存不同的资料选项，请在确认派发时修改。")
+            return {"id":tid,"status":old["status"]}
+        person=employee(db,eid)
+        mode="task" if person["role"]=="manager" else "direct"
+        workers=participants(db,eid,mode,value.revision)
+        db.execute("""INSERT INTO staff_turns(id,employee,actor,time,mode,prompt,title,members,material_policy,status)
+            VALUES(?,?,?,?,?,?,?,?,?,'待派发')""",(tid,eid,person["name"],now(),mode,text,title,
+            json.dumps(snapshot(person,workers,mode),ensure_ascii=False),policy))
+        return {"id":tid,"status":"待派发"}
+
+
+@router.get("/{tid}")
+def detail(project_id:UUID,tid:UUID):
+    with store(project_id) as db:
+        recover(db,project_id)
+        record=turn(lookup(db,tid))
+        record["members"]=json.loads(record["members"] or "[]")
+        record["children"]=[turn(r) for r in db.execute("SELECT * FROM staff_turns WHERE parent_id=? ORDER BY rowid",(str(tid),))]
+        for item in [record,*record["children"]]:
+            item["deliveries"]=json.loads(item["deliveries"] or "[]")
+        record["messages"]=[]
+        record["approval"]=None
+        pending=db.execute("SELECT id,actor,operation,arguments FROM task_permissions WHERE root=? AND state='等待' ORDER BY rowid DESC LIMIT 1",(str(tid),)).fetchone()
+        if pending and record["status"] in ("待确认","待补充资料"):
+            record["approval"]=dict(pending)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='task_messages'").fetchone():
+            record["messages"]=[dict(r) for r in db.execute("SELECT time,speaker,body FROM task_messages WHERE task=? ORDER BY id",(str(tid),))]
+        return record
+
+
+def record_message(db,tid,speaker,body):
+    db.execute("""CREATE TABLE IF NOT EXISTS task_messages (
+        id INTEGER PRIMARY KEY, task TEXT NOT NULL, time TEXT NOT NULL, speaker TEXT NOT NULL, body TEXT NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS task_message_history ON task_messages(task,id)")
+    db.execute("INSERT INTO task_messages(task,time,speaker,body) VALUES(?,?,?,?)",(tid,now(),speaker,body))
+
+
+class LaunchOptions(BaseModel):
+    shared_materials:bool|None=None
+
+
+@router.post("/{tid}/start",summary="确认派发任务")
+def start(project_id:UUID,tid:UUID,options:LaunchOptions|None=None):
+    return start_record(project_id,tid,shared_materials=options.shared_materials if options else None)
+
+
+def start_record(project_id,tid,on_started=None,shared_materials=None):
+    from staff_runtime import run_turn
+    with store(project_id) as db:
+        r=lookup(db,tid)
+        target(r["title"] or r["actor"])
+        if r["status"]!="待派发":
+            return {"id":str(tid),"status":r["status"]}
+    result=run_turn(project_id,r["employee"],str(tid),r["prompt"],r["mode"],confirm=True,on_started=on_started,
+                    shared_materials=shared_materials)
+    return {"id":str(tid),"status":result["status"]}
+
+
+@router.post("/{tid}/launch")
+def launch(project_id:UUID,tid:UUID,options:LaunchOptions|None=None):
+    return launch_background(project_id,tid,lambda ready:start_record(project_id,tid,ready,options.shared_materials if options else None),"确认派发任务")
+
+
+class Retry(LaunchOptions):
+    id:UUID
+
+
+@router.post("/{tid}/retry")
+def retry(project_id:UUID,tid:UUID,value:Retry):
+    from staff_runtime import run_turn
+    def run(ready):
+        with store(project_id) as db:
+            original=lookup(db,tid)
+            if original["status"] not in ("失败","部分失败","中断"):
+                raise HTTPException(409,"只有失败、部分失败或中断的任务可以重新执行。")
+            target(original["title"] or original["actor"])
+        result=run_turn(project_id,original["employee"],str(value.id),original["prompt"],original["mode"],
+                        title=original["title"],retry_of=str(tid),on_started=ready,
+                        shared_materials=value.shared_materials if value.shared_materials is not None else original["material_policy"]=="shared")
+        return {"id":result["id"],"status":result["status"]}
+    return launch_background(project_id,tid,run,"重新执行任务")
+
+
+def launch_background(project_id,tid,run,action):
+    # Release the browser connection as soon as the task owns its employee lock.
+    ready=Future()
+    def execute():
+        entry=dict(time=now(),project_id=project_id,area="任务",action=action,results=[],name=str(tid))
+        current.set(entry)
+        outcome,detail="成功",""
+        try:
+            result=run(ready.set_result)
+            if not ready.done():
+                ready.set_result(result)
+            if result["status"] in ("部分失败","失败","中断"):
+                outcome,detail="失败",result["status"]
+        except Exception as exc:
+            outcome,detail="失败",str(exc)
+            record_exception(action,exc,fields={"task_id":str(tid)})
+            if not ready.done():
+                ready.set_exception(exc)
+        finally:
+            try:
+                persist(project_id,entry,outcome,detail)
+            except HTTPException as exc:
+                if exc.status_code!=404:
+                    raise
+    Thread(target=execute,daemon=True).start()
+    return ready.result()
+
+
+@router.post("/{tid}/cancel",summary="取消项目任务")
+def cancel(project_id:UUID,tid:UUID):
+    with store(project_id) as db:
+        recover(db,project_id)
+        row=lookup(db,tid)
+        target(row["title"] or row["actor"])
+        status=row["status"]
+        if status in ("待派发","运行中","待确认","待补充资料"):
+            finish_cancel(db,tid,"用户已取消任务。")
+        elif status!="已取消":
+            raise HTTPException(409,"任务已结束，请刷新详情。")
+        return {"id":str(tid),"status":"已取消"}
+
+
+class Decision(BaseModel):
+    allow:bool
+
+
+@router.post("/{tid}/permissions/{aid}",summary="处理任务权限申请")
+def decide(project_id:UUID,tid:UUID,aid:UUID,value:Decision):
+    with store(project_id) as db:
+        recover(db,project_id)
+        row=lookup(db,tid)
+        target(row["title"])
+        if row["status"]!="待确认" or not db.execute("""UPDATE task_permissions SET state=?
+            WHERE id=? AND root=? AND state='等待'""",("允许" if value.allow else "拒绝",str(aid),str(tid))).rowcount:
+            raise HTTPException(409,"这项申请已处理或任务已结束。")
+        if not value.allow:
+            finish_cancel(db,tid,"用户拒绝了特殊权限操作，任务已取消。")
+        return {"allowed":value.allow}
+
+
+@router.post("/{tid}/materials/{aid}",summary="补充任务资料")
+def supply(project_id:UUID,tid:UUID,aid:UUID,text:str=Form(""),file:UploadFile|None=File(None)):
+    text=text.strip()
+    mime=image=None
+    if file:
+        data=file.file.read(4*1024*1024+1)
+        if len(data)>4*1024*1024:
+            raise HTTPException(422,"单份资料请控制在 4 MiB 内。")
+        if data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\xff\xd8\xff"):
+            mime="image/png" if data.startswith(b"\x89") else "image/jpeg"
+            image=data
+        else:
+            try:
+                content,_=extract(BytesIO(data),file.filename or "")
+            except Exception as exc:
+                raise HTTPException(422,"无法读取资料，请粘贴正文或上传可读取的文件。") from exc
+            if not content:
+                raise HTTPException(422,"文件没有可提取的内容。")
+            text+="\n"+content
+    if not (text.strip() or image) or len(text)>32000:
+        raise HTTPException(422,"请提供图片或不超过 32000 字的资料。")
+    with store(project_id) as db:
+        recover(db,project_id)
+        row=lookup(db,tid)
+        if row["status"]!="待补充资料" or not db.execute("""UPDATE task_permissions SET state='允许'
+            WHERE id=? AND root=? AND operation='补充任务资料' AND state='等待'""",(str(aid),str(tid))).rowcount:
+            raise HTTPException(409,"该资料请求已处理或失效。")
+        db.execute("INSERT INTO task_materials VALUES(?,?,?,?)",(str(aid),text,image,mime))
+        record_message(db,str(tid),"用户补充资料",text+("（已附图片）" if image else ""))
+        return {"received":True}
+
+
+@router.post("/{tid}/materials/{aid}/continue",summary="无补充资料，继续任务")
+def continue_without_material(project_id:UUID,tid:UUID,aid:UUID):
+    with store(project_id) as db:
+        recover(db,project_id)
+        row=lookup(db,tid)
+        target(row["title"])
+        if row["status"]!="待补充资料" or not db.execute("""UPDATE task_permissions SET state='允许'
+            WHERE id=? AND root=? AND state='等待' AND operation='补充任务资料'""",(str(aid),str(tid))).rowcount:
+            raise HTTPException(409,"该资料请求已处理或失效。")
+        db.execute("UPDATE staff_turns SET material_policy='self' WHERE id=?",(str(tid),))
+        db.execute("INSERT INTO task_materials(approval,body) VALUES(?,?)",(str(aid),NO_MORE_INPUT))
+        db.execute("""UPDATE staff_turns SET status='运行中',issue_reason=NULL
+            WHERE status='待补充资料' AND (id=? OR id=(SELECT turn_id FROM task_permissions WHERE id=?))""",
+            (str(tid),str(aid)))
+        record_message(db,str(tid),"用户选择继续进行",NO_MORE_INPUT)
+        return {"continued":True}
+
+
+@router.get("/{tid}/results")
+def results(project_id:UUID,tid:UUID):
+    with store(project_id) as db:
+        row=lookup(db,tid)
+        root=task_results.folder(project_id,tid)
+        warning=""
+        if row["status"] in ("完成","部分失败") and row["reply"] and not (root/task_results.REPORT).exists():
+            try:
+                task_results.put(root,task_results.REPORT,text=row["reply"],report=True)
+            except (ValueError,OSError,HTTPException):
+                warning="报告文件无法写入成果目录，可在下方读取已保存的文字结果。"
+        return {**task_results.contents(project_id,tid),"reply":row["reply"],"status":row["status"],"warning":warning}
+
+
+@router.get("/{tid}/results/download")
+def download(project_id:UUID,tid:UUID,name:str):
+    with store(project_id) as db:
+        lookup(db,tid)
+        path=task_results.result_file(task_results.folder(project_id,tid),name)
+        if not path.is_file():
+            raise HTTPException(404,"成果文件不存在。")
+        return FileResponse(path,filename=path.name,media_type="application/octet-stream")
+
+
+@alerts_router.get("")
+def notifications():
+    alerts=[]
+    for project in list_projects():
+        pid=project["id"]
+        with directory_lock():
+            path=database(PROJECTS/pid)
+            if not path.is_file():
+                continue
+            with closing(sqlite3.connect(path)) as db,db:
+                db.row_factory=sqlite3.Row
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_alerts'").fetchone():
+                    continue
+                recover(db,pid)
+                rows=db.execute("""SELECT a.id,a.task,a.title,a.status,a.reason FROM task_alerts a
+                    JOIN staff_turns t ON t.id=a.task WHERE a.seen=0 AND (a.status NOT IN ('待确认','待补充资料') OR
+                    (t.status=a.status AND a.id=(SELECT max(id) FROM task_alerts WHERE task=a.task)))
+                    ORDER BY a.id LIMIT 8""")
+                alerts.extend({**dict(r),"project":pid,"project_name":project["name"]} for r in rows)
+    return alerts
+
+
+@alerts_router.post("/{project_id}/{alert_id}")
+def dismiss(project_id:UUID,alert_id:int):
+    with store(project_id) as db:
+        db.execute("UPDATE task_alerts SET seen=1 WHERE id=?",(alert_id,))
+    return {"seen":True}
