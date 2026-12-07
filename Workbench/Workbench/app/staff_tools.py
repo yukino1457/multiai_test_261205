@@ -1,9 +1,8 @@
+from storage_layout import project_dir, skill_path
 import asyncio
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import uuid4
 
 from fastapi import HTTPException
 import httpx
@@ -11,14 +10,14 @@ import httpx
 from mcp_services import BUILTIN, DiscoveryError, inspect_service
 from activity import diagnostic, record_exception
 from diagnostics import scrub
-from projects import PROJECTS
-from resources import preview, relative, resource_dir, shared
+from resources import list_files, preview, relative, resource_dir, shared, shared_path
 from staff import store
-from knowledge import search
+from knowledge import extract, search
 import task_results
 import task_delivery
 import task_web
 from task_script import transform
+from task_space import space
 
 
 def spec(description, **fields):
@@ -34,36 +33,6 @@ def text_argument(args, key):
     return value
 
 
-def write_shared(pid, args, create):
-    name = relative(text_argument(args,"file"))
-    content = text_argument(args,"content")
-    with resource_dir(pid,"shared") as root:
-        path = root/name
-        if path.resolve()!=path or not path.parent.is_dir():
-            raise ValueError("文件路径无效。")
-        if path.suffix.lower() not in {".txt",".md",".csv",".json",".yaml",".yml",".xml",".py",".js",".ts",".html",".css",".toml",".log"}:
-            raise ValueError("请选择文本文件格式。")
-        if create:
-            with path.open("x",encoding="utf-8") as output:
-                try:
-                    output.write(content)
-                    output.flush()
-                except OSError:
-                    output.close()
-                    path.unlink(missing_ok=True)
-                    raise
-        else:
-            if not path.is_file():
-                raise ValueError("待编辑的文件不存在。")
-            temp=path.with_name(".edit-"+str(uuid4()))
-            try:
-                temp.write_text(content,encoding="utf-8")
-                os.replace(temp,path)
-            finally:
-                temp.unlink(missing_ok=True)
-    return "已保存 "+name.as_posix()
-
-
 def skill_text(pid, person, args):
     sid = text_argument(args,"skill")
     if sid not in person["skills"]:
@@ -72,7 +41,7 @@ def skill_text(pid, person, args):
     if not 0<=offset<=8*1024*1024:
         raise ValueError("起始位置无效。")
     with resource_dir(pid,"skills") as root:
-        path=root/sid/relative(text_argument(args,"file"))
+        path=skill_path(root,sid)/relative(text_argument(args,"file"))
         if path.resolve()!=path or not path.is_file() or path.stat().st_size>8*1024*1024:
             raise ValueError("Skill 文件不存在或超过 8 MiB。")
         with path.open(encoding="utf-8-sig") as f:
@@ -80,13 +49,13 @@ def skill_text(pid, person, args):
             return f.read(12000)
 
 
-def mcp(pid, service, invocation=None):
+def mcp(pid, service, invocation=None,*,task_directory=None):
     # Custom stdio adapters receive a neutral working directory. Their OS privileges
     # belong to the adapter itself, outside Workbench's shared-file interface.
     try:
         with TemporaryDirectory() as temp:
-            workspace=PROJECTS/str(pid) if service["address"]==BUILTIN else Path(temp)
-            return asyncio.run(asyncio.wait_for(inspect_service(service,workspace,invocation),90 if service["transport"]=="http" else 30))
+            workspace=project_dir(pid) if service["address"]==BUILTIN else Path(temp)
+            return asyncio.run(asyncio.wait_for(inspect_service(service,workspace,invocation,task_directory=task_directory),90 if service["transport"]=="http" else 30))
     except (DiscoveryError, OSError, ValueError, KeyError, TypeError, TimeoutError, httpx.HTTPError) as exc:
         secrets=tuple(json.loads(service["credentials"]).values())
         record_exception("MCP 执行异常",exc,fields={"service":service["name"],"request":invocation},secrets=secrets)
@@ -105,11 +74,16 @@ class EmployeeTools:
         self.forecast=None
         self.material=None
         self.material_received=False
-        self.catalog = {"search_knowledge":spec("按关键词检索本人的资料和已授权的共享资料",query="术语、型号、文件名或错误码")}
+        self.catalog = {"search_knowledge":spec("按关键词检索个人资料及本轮可用的参考资料",query="术语、型号、文件名或错误码")}
         self.remote = {}
         self.discovery = {}
         self.unavailable = []
         if root and not test_chat:
+            self.catalog["list_task_files"]=spec("列出本次执行的参考资料与团队交接件")
+            self.catalog["read_task_file"]=spec("分段读取本次协作区的文档",file="列表中的完整相对路径",offset="起始字符，首次填 0")
+            self.catalog["copy_task_file"]=spec("复制参考资料或交接件到个人工作目录，可用 MCP 加工",file="协作区文件相对路径",name="另存为工作文件名")
+            self.catalog["submit_task_file"]=spec("将工作目录中的文件提交本轮团队，保留各版交接件",file="个人工作目录中的文件")
+            self.catalog["suggest_reference"]=spec("建议用户把有长期复用价值的交付文件收入项目参考库",file="个人工作目录中的文件",reason="可复用的场景")
             self.catalog["request_material"]=spec("仅在任务明确依赖用户独有的未提供资料时索取，公开事实自行查证",reference="原始任务中明确指向用户私有输入的原文",reason="缺少的私有资料及用途")
             self.catalog["search_web"]=spec("搜索公开网页，使用公开主题关键词，返回候选来源",query="简明检索词")
             self.catalog["read_web"]=spec("读取公开网页、文本或 PDF 原文，返回来源、正文和相关链接",url="公开网址",offset="起始字符，首次填 0")
@@ -121,15 +95,13 @@ class EmployeeTools:
             schema["properties"]["sheets"]={"type":"object","description":"工作表名到二维行数组的映射，首行为列名，例如 {清单:[[名称,数量],[产品,2]]}"}
             schema["required"].append("sheets")
             self.catalog["save_result_text"]=spec("在本任务成果目录中交付文本文件",file="文本文件名",content="完整正文")
-            if person["read"]:
-                self.catalog["publish_result"]=spec("将获准读取的共享文件复制到本任务成果目录",file="共享文件相对路径")
-        if person["read"]:
+        if person["read"] and not root:
             self.catalog["list_shared"] = spec("列出共享文件")
             self.catalog["read_shared"] = spec("读取共享文件文本预览",file="文件相对路径")
-        if person["create"] and not test_chat:
-            self.catalog["create_shared"] = spec("新建共享文本文件",file="文件相对路径",content="完整正文")
-        if person["edit"] and not test_chat:
-            self.catalog["edit_shared"] = spec("更新已有共享文本文件",file="文件相对路径",content="完整新正文")
+        if root and person["create"]:
+            self.catalog["create_shared"]=spec("在本任务团队交接目录中新建文本",file="相对文件名",content="完整正文")
+        if root and person["edit"]:
+            self.catalog["edit_shared"]=spec("修改本任务团队交接目录中的文本",file="交接目录内相对文件名",content="完整正文")
         if person["skills"]:
             self.catalog["read_skill"] = spec("分段读取获授权 Skill 的文本文件",skill="Skill ID",file="如 SKILL.md",offset="起始字符，首次填 0")
         services=list(person["services"])
@@ -157,7 +129,7 @@ class EmployeeTools:
                 note("外部 MCP 已预配" if sid in person["services"] else "项目 MCP 可按需调用",row["name"])
                 continue
             try:
-                tools=mcp(pid,row)
+                tools=mcp(pid,row,task_directory=self.destination)
             except ValueError as exc:
                 self.unavailable.append(str(exc))
                 note("MCP 连接失败",str(exc))
@@ -187,7 +159,7 @@ class EmployeeTools:
         return row
 
     def references(self,query):
-        hits=search(self.pid,self.person,query)
+        hits=search(self.pid,self.person,query,self.root)
         if hits:
             self.note("检索到参考资料","\n".join(f"{r['source']} · 第 {r['section']} 段" for r in hits))
         return hits
@@ -234,9 +206,42 @@ class EmployeeTools:
                 raise ValueError("此工具仅支持文本格式，二进制文件请使用对应工具生成后导出。")
             with store(self.pid):
                 return task_results.put(self.destination,name,text=text_argument(args,"content"),revise=True)
-        if key=="publish_result":
+        if key=="suggest_reference":
+            name=text_argument(args,"file")
+            shared_path(self.destination,name)
+            reason=text_argument(args,"reason").strip()[:400]
+            if not reason:
+                raise ValueError("请说明适合复用的场景。")
+            self.note("建议成果入库",name+" · "+reason,reference_suggestion={"file":name,"reason":reason})
+            return "已记录建议。若该文件最终交付，用户可在成果页决定是否入库。"
+        if key in ("list_task_files","read_task_file","copy_task_file","submit_task_file","create_shared","edit_shared"):
+            root=space(self.pid,self.root)
             with store(self.pid):
-                return task_results.publish(self.pid,self.root,text_argument(args,"file"),self.destination)
+                if key=="list_task_files":
+                    return list_files(root)
+                name=text_argument(args,"file")
+                if key=="submit_task_file":
+                    source=shared_path(self.destination,name)
+                    handoff=task_results.result_file(root,"团队交接/"+self.destination.name+"/"+name)
+                    handoff.parent.mkdir(parents=True,exist_ok=True)
+                    version=1
+                    dest=handoff
+                    while dest.exists():
+                        version+=1
+                        dest=handoff.with_name(f"{handoff.stem}（{version}）{handoff.suffix}")
+                    return task_results.put(root,dest.relative_to(root).as_posix(),source=source)
+                if key in ("create_shared","edit_shared"):
+                    handoff=task_results.result_file(root,"团队交接/"+name)
+                    if key=="edit_shared" and not handoff.is_file():
+                        raise ValueError("待编辑的交接文件不存在。")
+                    return task_results.put(root,"团队交接/"+name,text=text_argument(args,"content"),revise=key=="edit_shared")
+                source=shared_path(root,name)
+                if key=="copy_task_file":
+                    return task_results.put(self.destination,text_argument(args,"name"),source=source)
+                with source.open("rb") as stream:
+                    text,status=extract(stream,name)
+                offset=max(0,int(args.get("offset",0)))
+                return {"正文":text[offset:offset+12000],"下次起点":offset+12000 if len(text)>offset+12000 else None,"状态":status}
         if key=="list_shared":
             return shared(self.pid)
         if key=="read_shared":
@@ -244,8 +249,6 @@ class EmployeeTools:
             if result["kind"]!="text":
                 raise ValueError("此格式没有文本预览。")
             return result["text"]
-        if key in ("create_shared","edit_shared"):
-            return write_shared(self.pid,args,key=="create_shared")
         if key=="read_skill":
             return skill_text(self.pid,self.person,args)
         if key in self.discovery:
@@ -255,7 +258,7 @@ class EmployeeTools:
             return {k:self.catalog[k] for k in keys}
         sid,revision,name=self.remote[key]
         row=self.service(sid,revision)
-        result=mcp(self.pid,row,{"name":name,"arguments":args})
+        result=mcp(self.pid,row,{"name":name,"arguments":args},task_directory=self.destination)
         text="\n".join(str(part.get("text","")) for part in result.get("content",[]) if part.get("type")=="text")
         if result.get("isError"):
             diagnostic("system","MCP 工具错误",row["name"]+" · "+name,

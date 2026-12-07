@@ -1,4 +1,5 @@
 """Local employee documents and permission-scoped keyword retrieval."""
+from storage_layout import project_dir, area
 from contextlib import contextmanager
 from io import BytesIO
 import os
@@ -12,7 +13,6 @@ from zipfile import ZipFile, BadZipFile
 from fastapi import APIRouter, File, HTTPException, Response, UploadFile
 
 from activity import ActivityRoute, target
-from projects import PROJECTS
 from resources import LIMIT, relative, spreadsheet_preview
 from staff import employee, store
 
@@ -189,9 +189,8 @@ def original(project_id: UUID,eid: UUID,doc_id:int):
             "X-Content-Type-Options":"nosniff"})
 
 
-def sync_shared(db,pid):
-    root = PROJECTS/str(pid)/"shared"
-    previous = {r["name"]:r for r in db.execute("SELECT id,name,stamp FROM knowledge_docs WHERE owner=''")}
+def sync_files(db,root,owner,allowed=None):
+    previous = {r["name"]:r for r in db.execute("SELECT id,name,stamp FROM knowledge_docs WHERE owner=?",(owner,))}
     if root.resolve()==root:
         for folder,dirs,files in os.walk(root):
             parent = Path(folder)
@@ -201,6 +200,8 @@ def sync_shared(db,pid):
                 if filename.startswith(".") or path.resolve()!=path or not path.is_file():
                     continue
                 name = path.relative_to(root).as_posix()
+                if allowed is not None and name not in allowed:
+                    continue
                 old = previous.pop(name,None)
                 stat = path.stat()
                 stamp = f"{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}"
@@ -216,24 +217,30 @@ def sync_shared(db,pid):
                 except (OSError,ValueError):
                     continue
                 doc_id=db.execute("""INSERT INTO knowledge_docs(owner,name,revision,size,stamp,index_status)
-                                    VALUES('',?,1,?,?,?)""",(name,stat.st_size,stamp,status)).lastrowid
+                                    VALUES(?,?,1,?,?,?)""",(owner,name,stat.st_size,stamp,status)).lastrowid
                 index(db,doc_id,name,text)
     db.executemany("DELETE FROM knowledge_docs WHERE id=?",[(r["id"],) for r in previous.values()])
 
 
-def search(pid,person,query):
+def search(pid,person,query,task=None):
     keywords=list(dict.fromkeys(terms(query)))[:48]
     if not keywords:
         return []
     with archive(pid) as db:
         scopes=[person["id"]]
-        if person["read"]:
-            sync_shared(db,pid)
+        if task:
+            from task_space import space
+            scope="task:"+str(task)
+            sync_files(db,space(pid,task),scope)
+            scopes.append(scope)
+        elif person["read"]:
+            from resources import reference_catalog
+            sync_files(db,area(project_dir(pid),"shared"),"",reference_catalog(db))
             scopes.append("")
         allowed=",".join("?" for _ in scopes)
         rows=db.execute(f"""SELECT d.name,d.owner,d.revision,p.section,p.body FROM knowledge_passages AS p
             JOIN knowledge_docs d ON d.id=p.document WHERE d.owner IN ({allowed})
             AND knowledge_passages MATCH ? ORDER BY rank,d.id,p.section LIMIT 4""",
             (*scopes," OR ".join('"'+word+'"' for word in keywords)))
-        return [{"source":("个人知识库" if r["owner"] else "共享空间")+"/"+r["name"],
+        return [{"source":("本次协作区" if r["owner"].startswith("task:") else "个人知识库" if r["owner"] else "项目参考库")+"/"+r["name"],
                  "section":r["section"],"text":r["body"]} for r in rows]

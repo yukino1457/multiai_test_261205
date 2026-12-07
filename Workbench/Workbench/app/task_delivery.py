@@ -1,4 +1,5 @@
 """Task-scoped working files, evidence for acceptance, and atomic publication."""
+from storage_layout import project_dir, area, turn_dir
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -14,13 +15,14 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 
-from projects import PROJECTS
 from task_results import REPORT, folder, result_file, put
 from network_checks import NetworkCall, checked_http
 
 
 def workspace(pid,root,tid):
-    path=PROJECTS/str(UUID(str(pid)))/"task-work"/str(UUID(str(root)))/str(UUID(str(tid)))
+    project=project_dir(pid)
+    parent=turn_dir(project,area(project,"task-work"),root,"任务")
+    path=turn_dir(project,parent,tid,"员工")
     if path.resolve()!=path:
         raise ValueError("任务工作目录无效。")
     path.mkdir(parents=True,exist_ok=True)
@@ -31,6 +33,15 @@ def local_files(path):
     return {f.relative_to(path).as_posix():f for f in path.rglob("*")
             if f.resolve()==f and f.is_file() and f.stat().st_size and
             not any(p.startswith(".") for p in f.relative_to(path).parts)}
+
+
+def file_versions(directory):
+    versions={}
+    for path in directory.rglob("*"):
+        if not any(part.startswith(".") for part in path.relative_to(directory).parts) and path.resolve()==path and path.is_file():
+            stat=path.stat()
+            versions[path.relative_to(directory).as_posix()]=(stat.st_mtime_ns,stat.st_size,stat.st_ino)
+    return versions
 
 
 def forecast(city,country,days):

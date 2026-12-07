@@ -1,3 +1,4 @@
+from storage_layout import project_dir, area, name_skill, skill_path
 from contextlib import closing, contextmanager, nullcontext
 import codecs
 import os
@@ -13,7 +14,7 @@ from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from projects import PROJECTS, database, directory_lock
+from projects import database, directory_lock
 from activity import ActivityRoute, execution, target
 
 router = APIRouter(prefix="/api/projects/{project_id}", route_class=ActivityRoute)
@@ -32,8 +33,8 @@ def relative(name, allow_hidden=False):
 @contextmanager
 def resource_dir(project_id, name):
     with directory_lock():
-        project = PROJECTS / str(project_id)
-        root = project / name
+        project = project_dir(project_id)
+        root = area(project,name)
         if not database(project).is_file():
             raise HTTPException(404, "项目不存在。")
         if root.resolve() != root or project.resolve() != project:
@@ -74,17 +75,20 @@ class SkillName(BaseModel):
 def skills(project_id: UUID):
     with resource_dir(project_id, "skills") as root, skill_names(root) as db:
         aliases = dict(db.execute("SELECT id,name FROM skill_names"))
+        ids=dict(db.execute("SELECT folder,id FROM skill_paths")) if db.execute("SELECT 1 FROM sqlite_master WHERE name='skill_paths'").fetchone() else {}
         rows = []
         for folder in root.iterdir():
             if folder.is_dir() and not folder.name.startswith(".") and folder.resolve() == folder:
-                rows.append({"id": folder.name, "name": aliases[folder.name]} if folder.name in aliases else skill_info(folder))
+                sid=ids.get(folder.name,folder.name)
+                rows.append({"id":sid,"name":aliases.get(sid) or skill_info(folder)["name"]})
         return sorted(rows, key=lambda row: row["name"].casefold())
 
 
 @router.get("/skills/{sid}", tags=["Skill 管理"], summary="查看 Skill 说明")
 def skill(project_id: UUID, sid: UUID):
     with resource_dir(project_id, "skills") as root, skill_names(root) as db:
-        info = skill_info(root / str(sid), preview=True)
+        info = skill_info(skill_path(root,sid), preview=True)
+        info["id"]=str(sid)
         alias = db.execute("SELECT name FROM skill_names WHERE id=?", (str(sid),)).fetchone()
         if alias:
             info["name"] = alias[0]
@@ -99,9 +103,10 @@ def rename_skill(project_id: UUID, sid: UUID, value: SkillName):
     if not name or any(ord(c) < 32 for c in name):
         raise HTTPException(422, "请输入有效的单行 Skill 名称。")
     with resource_dir(project_id, "skills") as root, skill_names(root) as db:
-        folder = root / str(sid)
+        folder = skill_path(root,sid)
         if folder.resolve() != folder or not folder.is_dir():
             raise HTTPException(404, "Skill 不存在。")
+        name_skill(root,folder,str(sid),name)
         db.execute("INSERT OR REPLACE INTO skill_names VALUES(?,?)", (str(sid),name))
         return {"id":str(sid), "name":name}
 
@@ -147,7 +152,7 @@ def import_skill(project_id: UUID, files: list[UploadFile] = File(...)):
                 unpack_skill([(f.filename or "", f.size or 0, lambda f=f: nullcontext(f.file))
                               for f in files if Path(f.filename or "").name != ".DS_Store"], draft)
             info = skill_info(draft)
-            draft.rename(root / sid)
+            name_skill(root,draft,sid,info["name"])
             target(info["name"])
             execution("system", "校验并保存 Skill", "已读取 SKILL.md 并保存到项目目录")
             return {"id": sid, "name": info["name"]}
@@ -161,7 +166,7 @@ def import_skill(project_id: UUID, files: list[UploadFile] = File(...)):
 @router.delete("/skills/{sid}", tags=["Skill 管理"], summary="删除 Skill")
 def remove_skill(project_id: UUID, sid: UUID):
     with resource_dir(project_id, "skills") as root, skill_names(root) as db:
-        folder = root / str(sid)
+        folder = skill_path(root,sid)
         if folder.resolve() != folder or not folder.is_dir():
             raise HTTPException(404, "Skill 不存在。")
         alias = db.execute("SELECT name FROM skill_names WHERE id=?", (str(sid),)).fetchone()
@@ -175,18 +180,42 @@ def remove_skill(project_id: UUID, sid: UUID):
     return {"deleted": True}
 
 
+def reference_catalog(db):
+    db.execute("CREATE TABLE IF NOT EXISTS project_references(name TEXT PRIMARY KEY, common INTEGER NOT NULL DEFAULT 0)")
+    return dict(db.execute("SELECT name, common FROM project_references"))
+
+
+def list_files(root):
+    result=[]
+    for folder,dirs,names in os.walk(root):
+        parent=Path(folder)
+        dirs[:]=[d for d in dirs if not d.startswith(".") and (parent/d).resolve()==parent/d]
+        for name in names:
+            path=parent/name
+            if not name.startswith(".") and path.resolve()==path and path.is_file():
+                result.append({"path":path.relative_to(root).as_posix(),"size":path.stat().st_size})
+    return sorted(result,key=lambda item:item["path"].casefold())
+
+
 @router.get("/shared", tags=["共享知识库"], summary="刷新文件列表")
 def shared(project_id: UUID):
-    with resource_dir(project_id, "shared") as root:
-        result = []
-        for folder, dirs, names in os.walk(root):
-            parent = Path(folder)
-            dirs[:] = [d for d in dirs if not d.startswith(".") and (parent/d).resolve() == parent/d]
-            for name in names:
-                file = parent / name
-                if not name.startswith(".") and file.resolve() == file and file.is_file():
-                    result.append({"path":file.relative_to(root).as_posix(), "size": file.stat().st_size})
-        return sorted(result, key=lambda item:item["path"].casefold())
+    with resource_dir(project_id,"shared") as root, closing(sqlite3.connect(database(root.parent))) as db, db:
+        catalog=reference_catalog(db)
+        return [dict(f,curated=f["path"] in catalog,common=bool(catalog.get(f["path"]))) for f in list_files(root)]
+
+
+class ReferenceSetting(BaseModel):
+    common:bool=False
+
+
+@router.put("/shared/reference",tags=["共享知识库"],summary="收入项目参考库或设置项目通用资料")
+def set_reference(project_id:UUID,name:str,value:ReferenceSetting):
+    with resource_dir(project_id,"shared") as root, closing(sqlite3.connect(database(root.parent))) as db, db:
+        shared_path(root,name)
+        reference_catalog(db)
+        db.execute("INSERT OR REPLACE INTO project_references VALUES(?,?)",(name,value.common))
+        target(name)
+    return {"common":value.common}
 
 
 @router.post("/shared", status_code=201, tags=["共享知识库"], summary="添加文件")
@@ -204,6 +233,9 @@ def add_file(project_id: UUID, file: UploadFile = File(...)):
             with tmp.open("xb") as out:
                 shutil.copyfileobj(file.file, out)
             tmp.rename(dest)
+            with closing(sqlite3.connect(database(root.parent))) as db, db:
+                reference_catalog(db)
+                db.execute("INSERT OR REPLACE INTO project_references VALUES(?,0)",(path.name,))
             execution("system", "写入共享文件", f"已写入 {file.size} 字节")
         finally:
             tmp.unlink(missing_ok=True)
@@ -223,6 +255,9 @@ def delete_shared_file(project_id: UUID, name: str):
         path = shared_path(root, name)
         try:
             path.unlink()
+            with closing(sqlite3.connect(database(root.parent))) as db, db:
+                reference_catalog(db)
+                db.execute("DELETE FROM project_references WHERE name=?",(name,))
             execution("system", "移除共享文件", "已从项目共享目录删除")
         except FileNotFoundError as exc:
             raise HTTPException(404, "文件不存在。") from exc

@@ -1,4 +1,8 @@
+from storage_layout import project_dir, submitted_name
 import json
+import os
+import subprocess
+import sys
 from concurrent.futures import Future
 from threading import Thread
 from contextlib import closing
@@ -13,13 +17,16 @@ from pydantic import BaseModel, Field
 
 from activity import ActivityRoute, current, now, persist, record_exception, target
 from staff import NO_MORE_INPUT, check_team, employee, exclusive, saved_team, store, team_candidates, turn
-from projects import PROJECTS, database, directory_lock, list_projects
+from projects import database, directory_lock, list_projects
 import task_results
+import task_report
+import task_space
 
 router=APIRouter(prefix="/api/projects/{project_id}/tasks/records",tags=["任务"],route_class=ActivityRoute)
 ROOTS="mode IN ('task','direct')"
 alerts_router=APIRouter(prefix="/api/task-alerts")
 STATUSES=("运行中","待派发","待确认","待补充资料","完成","中断","已取消","部分失败","失败")
+REWORK_REQUEST="追加联合返工轮数"
 SUMMARY="""rowid AS cursor,id,employee,actor,mode,time,started,ended,status,material_policy,
            COALESCE(title,substr(prompt,1,64)) AS title"""
 
@@ -49,30 +56,34 @@ def lookup(db,tid):
     return row
 
 
-def finish_cancel(db,tid,reason):
+def finish_cancel(db,pid,tid,reason):
     db.execute("""UPDATE staff_turns SET status='已取消',phase=NULL,ended=COALESCE(ended,?),reply=?,issue_reason=?
         WHERE (id=? OR parent_id=?) AND status IN ('待派发','运行中','待确认','待补充资料','取消中')""",
         (now(),reason,reason,str(tid),str(tid)))
-    db.execute("UPDATE task_permissions SET state='已取消' WHERE root=? AND state IN ('等待','允许')",(str(tid),))
+    db.execute("UPDATE task_permissions SET state='已取消' WHERE root=? AND state IN ('等待','允许','已答复')",(str(tid),))
+    task_report.ensure(db,pid,tid)
 
 
 def recover(db,pid):
     for legacy in db.execute("SELECT id,issue_reason FROM staff_turns WHERE status='取消中'").fetchall():
-        finish_cancel(db,legacy["id"],legacy["issue_reason"] or "任务已取消。")
+        finish_cancel(db,pid,legacy["id"],legacy["issue_reason"] or "任务已取消。")
     # A live executor holds this SQLite lock for the whole turn, across processes.
     actors=db.execute("""SELECT DISTINCT employee FROM staff_turns
         WHERE status IN ('运行中','待确认','待补充资料') AND mode IN ('task','direct','subtask')""").fetchall()
+    interrupted=[]
     for actor, in actors:
         try:
             with exclusive(pid,actor):
-                db.execute("""UPDATE staff_turns SET status='中断',phase=NULL,issue_reason='工作台执行进程已停止，未自动重试外部操作。',
+                interrupted.extend(db.execute("""UPDATE staff_turns SET status='中断',ended=?,phase=NULL,issue_reason='工作台执行进程已停止，未自动重试外部操作。',
                     reply='工作台已停止，上次执行未完成。' WHERE employee=?
-                    AND mode IN ('task','direct','subtask') AND status IN ('运行中','待确认','待补充资料')""",(actor,))
-                db.execute("""UPDATE task_permissions SET state='已失效' WHERE state IN ('等待','允许') AND root IN
+                    AND mode IN ('task','direct','subtask') AND status IN ('运行中','待确认','待补充资料') RETURNING id""",(now(),actor)).fetchall())
+                db.execute("""UPDATE task_permissions SET state='已失效' WHERE state IN ('等待','允许','已答复') AND root IN
                     (SELECT id FROM staff_turns WHERE employee=? AND status='中断')""",(actor,))
         except HTTPException as exc:
             if exc.status_code!=409:
                 raise
+    for row in interrupted:
+        task_report.ensure(db,pid,row["id"])
 
 
 @router.get("")
@@ -98,7 +109,7 @@ def board(project_id:UUID,status:str="",before:int|None=Query(None,ge=1)):
         activities={}
         waiting=set()
         for r in active:
-            activities[r["employee"]]={"name":r["actor"],"phase":{"待确认":"等待权限确认","待补充资料":"等待用户补充资料"}.get(r["status"],r["phase"] or "正在执行"),"title":r["title"]}
+            activities[r["employee"]]={"name":r["actor"],"phase":{"待确认":"等待返工确认" if r["phase"]=="等待返工确认" else "等待权限确认","待补充资料":"等待用户补充资料"}.get(r["status"],r["phase"] or "正在执行"),"title":r["title"]}
             waiting.update(p["id"] for p in json.loads(r["members"] or "[]"))
         return {"counts":counts,"items":[dict(r) for r in rows[:25]],"more":len(rows)>25,
                 "activities":activities,"waiting":sorted(waiting-set(activities))}
@@ -111,6 +122,7 @@ class Draft(BaseModel):
     text:str=Field(min_length=1,max_length=24000)
     revision:int
     shared_materials:bool=False
+    references:list[str]|None=None
 
 
 @router.post("",summary="创建待派发任务",status_code=201)
@@ -135,6 +147,7 @@ def create(project_id:UUID,value:Draft):
         db.execute("""INSERT INTO staff_turns(id,employee,actor,time,mode,prompt,title,members,material_policy,status)
             VALUES(?,?,?,?,?,?,?,?,?,'待派发')""",(tid,eid,person["name"],now(),mode,text,title,
             json.dumps(snapshot(person,workers,mode),ensure_ascii=False),policy))
+        task_space.bind(db,project_id,tid,value.references)
         return {"id":tid,"status":"待派发"}
 
 
@@ -143,10 +156,16 @@ def detail(project_id:UUID,tid:UUID):
     with store(project_id) as db:
         recover(db,project_id)
         record=turn(lookup(db,tid))
+        record["collaboration_files"]=task_space.list_files(task_space.space(project_id,tid))
         record["members"]=json.loads(record["members"] or "[]")
         record["children"]=[turn(r) for r in db.execute("SELECT * FROM staff_turns WHERE parent_id=? ORDER BY rowid",(str(tid),))]
         for item in [record,*record["children"]]:
             item["deliveries"]=json.loads(item["deliveries"] or "[]")
+        if record["deliveries"]:
+            project=project_dir(project_id)
+            output=task_results.folder(project_id,tid)
+            record["deliveries"]=[name if (output/name).is_file() else submitted_name(project,name)
+                                  for name in record["deliveries"]]
         record["messages"]=[]
         record["approval"]=None
         pending=db.execute("SELECT id,actor,operation,arguments FROM task_permissions WHERE root=? AND state='等待' ORDER BY rowid DESC LIMIT 1",(str(tid),)).fetchone()
@@ -166,14 +185,15 @@ def record_message(db,tid,speaker,body):
 
 class LaunchOptions(BaseModel):
     shared_materials:bool|None=None
+    references:list[str]|None=None
 
 
 @router.post("/{tid}/start",summary="确认派发任务")
 def start(project_id:UUID,tid:UUID,options:LaunchOptions|None=None):
-    return start_record(project_id,tid,shared_materials=options.shared_materials if options else None)
+    return start_record(project_id,tid,shared_materials=options.shared_materials if options else None,references=options.references if options else None)
 
 
-def start_record(project_id,tid,on_started=None,shared_materials=None):
+def start_record(project_id,tid,on_started=None,shared_materials=None,references=None):
     from staff_runtime import run_turn
     with store(project_id) as db:
         r=lookup(db,tid)
@@ -181,13 +201,13 @@ def start_record(project_id,tid,on_started=None,shared_materials=None):
         if r["status"]!="待派发":
             return {"id":str(tid),"status":r["status"]}
     result=run_turn(project_id,r["employee"],str(tid),r["prompt"],r["mode"],confirm=True,on_started=on_started,
-                    shared_materials=shared_materials)
+                    shared_materials=shared_materials,references=references)
     return {"id":str(tid),"status":result["status"]}
 
 
 @router.post("/{tid}/launch")
 def launch(project_id:UUID,tid:UUID,options:LaunchOptions|None=None):
-    return launch_background(project_id,tid,lambda ready:start_record(project_id,tid,ready,options.shared_materials if options else None),"确认派发任务")
+    return launch_background(project_id,tid,lambda ready:start_record(project_id,tid,ready,options.shared_materials if options else None,options.references if options else None),"确认派发任务")
 
 
 class Retry(LaunchOptions):
@@ -204,7 +224,7 @@ def retry(project_id:UUID,tid:UUID,value:Retry):
                 raise HTTPException(409,"只有失败、部分失败或中断的任务可以重新执行。")
             target(original["title"] or original["actor"])
         result=run_turn(project_id,original["employee"],str(value.id),original["prompt"],original["mode"],
-                        title=original["title"],retry_of=str(tid),on_started=ready,
+                        title=original["title"],retry_of=str(tid),on_started=ready,references=value.references,
                         shared_materials=value.shared_materials if value.shared_materials is not None else original["material_policy"]=="shared")
         return {"id":result["id"],"status":result["status"]}
     return launch_background(project_id,tid,run,"重新执行任务")
@@ -246,7 +266,8 @@ def cancel(project_id:UUID,tid:UUID):
         target(row["title"] or row["actor"])
         status=row["status"]
         if status in ("待派发","运行中","待确认","待补充资料"):
-            finish_cancel(db,tid,"用户已取消任务。")
+            record_message(db,str(tid),"用户取消任务","停止当前任务。")
+            finish_cancel(db,project_id,tid,"用户已取消任务。")
         elif status!="已取消":
             raise HTTPException(409,"任务已结束，请刷新详情。")
         return {"id":str(tid),"status":"已取消"}
@@ -263,11 +284,35 @@ def decide(project_id:UUID,tid:UUID,aid:UUID,value:Decision):
         row=lookup(db,tid)
         target(row["title"])
         if row["status"]!="待确认" or not db.execute("""UPDATE task_permissions SET state=?
-            WHERE id=? AND root=? AND state='等待'""",("允许" if value.allow else "拒绝",str(aid),str(tid))).rowcount:
+            WHERE id=? AND root=? AND operation!=? AND state='等待'""",("允许" if value.allow else "拒绝",str(aid),str(tid),REWORK_REQUEST)).rowcount:
             raise HTTPException(409,"这项申请已处理或任务已结束。")
+        operation=db.execute("SELECT operation FROM task_permissions WHERE id=?",(str(aid),)).fetchone()[0]
+        record_message(db,str(tid),"用户允许操作" if value.allow else "用户拒绝操作",operation)
         if not value.allow:
-            finish_cancel(db,tid,"用户拒绝了特殊权限操作，任务已取消。")
+            finish_cancel(db,project_id,tid,"用户拒绝了特殊权限操作，任务已取消。")
         return {"allowed":value.allow}
+
+
+class ReworkDecision(BaseModel):
+    # An explicit null finishes with the current acceptance result.
+    rounds:int|None=Field(strict=True,ge=1,le=99)
+
+
+@router.post("/{tid}/rework/{aid}",summary="处理联合返工申请")
+def decide_rework(project_id:UUID,tid:UUID,aid:UUID,value:ReworkDecision):
+    with store(project_id) as db:
+        recover(db,project_id)
+        row=lookup(db,tid)
+        target(row["title"])
+        if row["status"]!="待确认" or not db.execute("""UPDATE task_permissions
+                SET state='已答复',arguments=json_set(arguments,'$.rounds',?)
+                WHERE id=? AND root=? AND operation=? AND state='等待'""",
+                (value.rounds,str(aid),str(tid),REWORK_REQUEST)).rowcount:
+            raise HTTPException(409,"这项返工申请已处理或任务已结束。")
+        choice=f"批准追加 {value.rounds} 轮返工" if value.rounds else "结束返工，按当前验收结果结项"
+        record_message(db,str(tid),"用户处理返工申请",choice)
+        db.execute("UPDATE staff_turns SET status='运行中',phase=?,issue_reason=NULL WHERE id=?",(choice,str(tid)))
+        return {"rounds":value.rounds}
 
 
 @router.post("/{tid}/materials/{aid}",summary="补充任务资料")
@@ -298,6 +343,9 @@ def supply(project_id:UUID,tid:UUID,aid:UUID,text:str=Form(""),file:UploadFile|N
             WHERE id=? AND root=? AND operation='补充任务资料' AND state='等待'""",(str(aid),str(tid))).rowcount:
             raise HTTPException(409,"该资料请求已处理或失效。")
         db.execute("INSERT INTO task_materials VALUES(?,?,?,?)",(str(aid),text,image,mime))
+        if file:
+            name=task_space.add_supplement(db,project_id,tid,file.filename or "补充资料",data)
+            record_message(db,str(tid),"用户添加本次参考文件",name)
         record_message(db,str(tid),"用户补充资料",text+("（已附图片）" if image else ""))
         return {"received":True}
 
@@ -323,6 +371,7 @@ def continue_without_material(project_id:UUID,tid:UUID,aid:UUID):
 @router.get("/{tid}/results")
 def results(project_id:UUID,tid:UUID):
     with store(project_id) as db:
+        recover(db,project_id)
         row=lookup(db,tid)
         root=task_results.folder(project_id,tid)
         warning=""
@@ -331,17 +380,56 @@ def results(project_id:UUID,tid:UUID):
                 task_results.put(root,task_results.REPORT,text=row["reply"],report=True)
             except (ValueError,OSError,HTTPException):
                 warning="报告文件无法写入成果目录，可在下方读取已保存的文字结果。"
-        return {**task_results.contents(project_id,tid),"reply":row["reply"],"status":row["status"],"warning":warning}
+        report,report_warning=task_report.ensure(db,project_id,tid)
+        suggestions={}
+        if row["status"] in ("完成","部分失败"):
+            origins=next((s.get("origins",{}) for s in reversed(json.loads(row["trace"])) if s["label"]=="发布任务成果"),{})
+            recommended={}
+            for turn_id,actor,trace in db.execute("SELECT id,actor,trace FROM staff_turns WHERE id=? OR parent_id=?",(str(tid),str(tid))):
+                for step in json.loads(trace):
+                    item=step.get("reference_suggestion")
+                    if item:
+                        recommended[(turn_id,item["file"])]=actor+" · "+item["reason"]
+            suggestions={name:recommended[tuple(source)] for name,source in origins.items() if tuple(source) in recommended}
+        return {**task_results.contents(project_id,tid),"reply":row["reply"],"status":row["status"],
+                "warning":" ".join(filter(None,(warning,report_warning))),"execution_report":report,"suggestions":suggestions}
 
 
 @router.get("/{tid}/results/download")
 def download(project_id:UUID,tid:UUID,name:str):
     with store(project_id) as db:
         lookup(db,tid)
-        path=task_results.result_file(task_results.folder(project_id,tid),name)
+        root=task_results.folder(project_id,tid)
+        path=task_results.result_file(root,name)
+        if not path.exists():
+            path=task_results.result_file(root,submitted_name(project_dir(project_id),name))
         if not path.is_file():
             raise HTTPException(404,"成果文件不存在。")
         return FileResponse(path,filename=path.name,media_type="application/octet-stream")
+
+
+@router.post("/{tid}/results/open-directory",summary="打开任务成果目录")
+def open_result_directory(project_id:UUID,tid:UUID):
+    with store(project_id) as db:
+        row=lookup(db,tid)
+        target(row["title"] or row["actor"])
+        task_report.ensure(db,project_id,tid)
+        try:
+            directory=task_results.folder(project_id,tid)
+        except ValueError as exc:
+            raise HTTPException(403,"成果目录路径无效。") from exc
+        if not directory.is_dir():
+            raise HTTPException(404,"本次任务尚无已发布的成果目录。")
+    try:
+        if os.name=="nt":
+            os.startfile(str(directory),"open")
+        elif sys.platform=="darwin":
+            subprocess.run(["/usr/bin/open",str(directory)],check=True,timeout=10)
+        else:
+            raise HTTPException(422,"此平台暂不支持打开本地目录。")
+    except (OSError,subprocess.SubprocessError) as exc:
+        raise HTTPException(503,"系统文件管理器未能打开目录，请使用页面上的目录路径。") from exc
+    return {"opened":True}
 
 
 @alerts_router.get("")
@@ -350,7 +438,7 @@ def notifications():
     for project in list_projects():
         pid=project["id"]
         with directory_lock():
-            path=database(PROJECTS/pid)
+            path=database(project_dir(pid))
             if not path.is_file():
                 continue
             with closing(sqlite3.connect(path)) as db,db:

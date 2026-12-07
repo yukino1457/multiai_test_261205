@@ -1,3 +1,4 @@
+from storage_layout import project_dir, area, skill_path
 from contextlib import closing, contextmanager
 import json
 import sqlite3
@@ -9,13 +10,12 @@ from pydantic import BaseModel, Field
 
 from activity import ActivityRoute, target
 from connections import store as connection_store
-from projects import PROJECTS
 
 router = APIRouter(prefix="/api/projects/{project_id}/staff", tags=["员工"], route_class=ActivityRoute)
 tasks_router = APIRouter(prefix="/api/projects/{project_id}/tasks", tags=["任务"], route_class=ActivityRoute)
 
 NO_MORE_INPUT = "用户没有其他资料可提供，请自行选择方法继续。使用已获准访问的资料、公开来源或明确标注的假设，说明仍无法核实的内容。本任务后续无需用户补充资料。"
-SHARED_INPUT = "用户已将本任务所需资料放在项目共享空间。优先检索和读取有权访问的共享文件；有缺项时自行查证、说明假设或调整方法，本任务无需用户补充资料。"
+SHARED_INPUT = "本任务无需用户补充资料。请查阅本次协作区的选定资料；有缺项时自行查证、说明假设或调整方法。"
 
 
 class EmployeeProfile(BaseModel):
@@ -112,7 +112,7 @@ def employee(db, eid):
 @contextmanager
 def exclusive(pid, eid):
     # SQLite releases this per-employee lock if the process exits mid-conversation.
-    path = PROJECTS / str(pid) / (".staff-"+str(eid)+".sqlite3")
+    path = project_dir(pid) / (".staff-"+str(eid)+".sqlite3")
     with closing(sqlite3.connect(path, timeout=0)) as lock:
         try:
             lock.execute("BEGIN IMMEDIATE")
@@ -132,7 +132,7 @@ def save(db, pid, eid, value, *, new):
     if not db.execute("SELECT 1 FROM connections WHERE id=?", (str(value.connection),)).fetchone():
         raise HTTPException(422, "请选择本项目的模型连接。")
     for sid in value.skills:
-        manifest = PROJECTS/str(pid)/"skills"/str(sid)/"SKILL.md"
+        manifest = skill_path(area(project_dir(pid),"skills"),sid)/"SKILL.md"
         if manifest.resolve()!=manifest or not manifest.is_file():
             raise HTTPException(422, "所选 Skill 已不存在。")
     has_mcp = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_services'").fetchone()
@@ -195,7 +195,10 @@ def history_for(project_id, eid, mode):
     with store(project_id) as db:
         employee(db,eid)
         scope = (str(eid), mode)
-        if db.execute("SELECT 1 FROM staff_turns WHERE employee=? AND mode=? AND status='运行中'",scope).fetchone():
+        if mode in ("task","direct"):
+            from task_board import recover
+            recover(db,project_id)
+        elif db.execute("SELECT 1 FROM staff_turns WHERE employee=? AND mode=? AND status='运行中'",scope).fetchone():
             try:
                 with exclusive(project_id,eid):
                     db.execute("UPDATE staff_turns SET status='中断',reply='工作台已停止，上次执行未完成。' WHERE employee=? AND mode=? AND status='运行中'",scope)
@@ -217,6 +220,7 @@ class ChatMessage(Message):
 
 class TaskMessage(Message):
     shared_materials:bool=False
+    references:list[str]|None=None
 
 
 class TeamLayout(BaseModel):
@@ -319,4 +323,5 @@ def submit(project_id, eid, value, mode,revision=None):
                 raise HTTPException(409, "消息标识已使用。")
             return turn(old)
     return run_turn(project_id,eid,str(value.id),text,mode,revision=revision,
+                    references=value.references if isinstance(value,TaskMessage) else None,
                     shared_materials=value.shared_materials if isinstance(value,TaskMessage) else None)

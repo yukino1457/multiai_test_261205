@@ -1,3 +1,4 @@
+from storage_layout import project_dir
 from contextlib import closing, contextmanager
 from time import monotonic
 from uuid import UUID, uuid4
@@ -12,7 +13,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, SecretStr
 
-from projects import PROJECTS, database, directory_lock
+from projects import database, directory_lock
 from activity import ActivityRoute, diagnostic, execution, target
 from diagnostics import context, scope
 from network_checks import CallFailure, NetworkCall, TRANSIENT_STATUS, checked_http
@@ -44,7 +45,7 @@ class Update(Fields, Version):
 @contextmanager
 def store(project_id):
     with directory_lock():
-        path = database(PROJECTS / str(project_id))
+        path = database(project_dir(project_id))
         if not path.is_file():
             raise HTTPException(404, "未找到所选项目。")
         with closing(sqlite3.connect(path)) as conn, conn:

@@ -1,3 +1,4 @@
+from storage_layout import project_dir, area
 import asyncio
 from contextlib import closing, contextmanager
 import json
@@ -16,7 +17,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from projects import PROJECTS, database, directory_lock
+from projects import database, directory_lock
 from activity import ActivityRoute, execution, record_exception, target
 from network_checks import NetworkCall, CallFailure
 
@@ -25,10 +26,10 @@ VERSION = "2025-06-18"
 BUILTIN = "workbench:python"
 # A missing URL denotes an adapter included in both portable runtimes.
 PRESETS = {
-    "excel": ("Excel 工作簿", "读写共享目录中的 .xlsx 单元格", None),
-    "files": ("共享文件系统", "列出共享文件，读取文本", None),
-    "word": ("Word 文档", "读取共享目录中的 .docx 正文", None),
-    "csv": ("CSV 表格", "预览共享目录中的 CSV 行列", None),
+    "excel": ("Excel 工作簿", "读写当前工作目录中的 .xlsx 单元格", None),
+    "files": ("共享文件系统", "列出当前工作目录的文件，读取文本", None),
+    "word": ("Word 文档", "读取当前工作目录中的 .docx 正文", None),
+    "csv": ("CSV 表格", "预览当前工作目录中的 CSV 行列", None),
     "fusion": ("Autodesk Fusion", "需打开 Fusion 并启用本地 MCP 服务", "http://127.0.0.1:27182/mcp"),
     "github": ("GitHub", "需在编辑中填写 GitHub 访问令牌", "https://api.githubcopilot.com/mcp/"),
     "learn": ("Microsoft Learn", "联网查询微软官方技术文档", "https://learn.microsoft.com/api/mcp"),
@@ -56,7 +57,7 @@ class Version(BaseModel):
 @contextmanager
 def store(pid):
     with directory_lock():
-        path = database(PROJECTS / str(pid))
+        path = database(project_dir(pid))
         if not path.is_file():
             raise HTTPException(404, "项目不存在。")
         with closing(sqlite3.connect(path)) as db, db:
@@ -221,7 +222,7 @@ async def discover(exchange, negotiated, invocation=None):
         seen.add(cursor)
 
 
-async def inspect_service(row, workspace, invocation=None):
+async def inspect_service(row, workspace, invocation=None,*,task_directory=None):
     secrets = json.loads(row["credentials"])
     headers = {}
     if row["transport"] == "stdio":
@@ -231,7 +232,8 @@ async def inspect_service(row, workspace, invocation=None):
         if program == BUILTIN:
             program = sys.executable
             args = ["-I", "-B", str(Path(__file__).with_name("builtin_mcp.py")), *args]
-            workspace = workspace / "shared"
+            env["WORKBENCH_PROJECT_DB"]=str(workspace/"project.sqlite3")
+            workspace = task_directory if task_directory is not None else area(workspace,"shared")
             if workspace.resolve() != workspace:
                 raise DiscoveryError("共享目录路径无效。")
             workspace.mkdir(exist_ok=True)
@@ -323,7 +325,7 @@ def test(project_id: UUID,sid: UUID,value: Version):
         if not row["enabled"]:
             raise HTTPException(409,"请先启用服务。")
     try:
-        tools=asyncio.run(asyncio.wait_for(inspect_service(row,PROJECTS/str(project_id)),90 if row["transport"]=="http" else 20))
+        tools=asyncio.run(asyncio.wait_for(inspect_service(row,project_dir(project_id)),90 if row["transport"]=="http" else 20))
         status="连接成功"
     except DiscoveryError as exc:
         tools,status=[],str(exc)

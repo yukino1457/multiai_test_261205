@@ -1,3 +1,4 @@
+from storage_layout import project_dir
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -32,12 +33,18 @@ def now():
 @contextmanager
 def journal(project_id, *, allow_archived=False):
     with directory_lock():
-        folder = PROJECTS / str(project_id)
+        folder = project_dir(project_id)
         if allow_archived and not folder.exists():
-            folder = PROJECTS.parent / "deleted-projects" / str(project_id)
+            folder = project_dir(project_id,PROJECTS.parent/"deleted-projects")
         if not database(folder).is_file():
             raise HTTPException(404, "项目不存在。")
-        with closing(sqlite3.connect(folder / "activity.sqlite3")) as db, db:
+        log_path=folder/"activity.sqlite3"
+        if not log_path.exists():
+            from storage_layout import safe
+            logs=safe(folder/"日志")
+            logs.mkdir(exist_ok=True)
+            log_path=logs/"activity.sqlite3"
+        with closing(sqlite3.connect(log_path)) as db, db:
             db.row_factory = sqlite3.Row
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 db.execute("BEGIN")

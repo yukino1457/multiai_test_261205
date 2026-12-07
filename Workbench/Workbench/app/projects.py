@@ -5,12 +5,13 @@ import sqlite3
 from shutil import rmtree
 from uuid import UUID, uuid4
 
+from storage_layout import DATA, PROJECTS, project_dir, project_name, area
+
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 router = APIRouter(prefix="/api/projects")
-DATA = Path(__file__).resolve().parent.parent / "data"
-PROJECTS = DATA / "projects"
+
 
 
 class ProjectInput(BaseModel):
@@ -46,7 +47,7 @@ def read_project(folder):
 
 
 def existing(project_id, revision):
-    folder = PROJECTS / str(project_id)
+    folder = project_dir(project_id)
     if not database(folder).is_file():
         raise HTTPException(404, "项目已不存在，请重新打开项目页。")
     if read_project(folder)["revision"] != revision:
@@ -70,11 +71,12 @@ def create_project(fields: ProjectInput):
     now = datetime.now(timezone.utc).isoformat()
     with directory_lock():
         PROJECTS.mkdir(exist_ok=True)
-        folder = PROJECTS / project_id
+        folder = project_name(PROJECTS,fields.name,project_id)
         draft = PROJECTS / (".creating-" + project_id)
         draft.mkdir()
         try:
-            (draft / "shared").mkdir()
+            area(draft,"shared").mkdir()
+            (draft/"日志").mkdir()
             with closing(sqlite3.connect(database(draft))) as conn, conn:
                 conn.execute("""CREATE TABLE project (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
@@ -97,6 +99,16 @@ def update_project(project_id: UUID, fields: ProjectUpdate):
             conn.execute("""UPDATE project SET name=?, description=?, updated_at=?,
                          revision=revision+1 WHERE id=?""",
                          (fields.name, fields.description, datetime.now(timezone.utc).isoformat(), str(project_id)))
+            has_turns=conn.execute("SELECT 1 FROM sqlite_master WHERE name='staff_turns'").fetchone()
+            busy=has_turns and conn.execute("SELECT 1 FROM staff_turns WHERE status IN ('运行中','待确认','待补充资料') LIMIT 1").fetchone()
+        if not busy:
+            renamed=project_name(PROJECTS,fields.name,str(project_id),folder)
+            if folder!=renamed:
+                try:
+                    folder.rename(renamed)
+                    folder=renamed
+                except PermissionError:
+                    pass  # An open directory handle can defer the rename until next startup.
         return read_project(folder)
 
 
@@ -106,4 +118,4 @@ def delete_project(project_id: UUID, revision: int = Query(ge=1)):
         folder = existing(project_id, revision)
         deleted = DATA / "deleted-projects"
         deleted.mkdir(exist_ok=True)
-        folder.rename(deleted / str(project_id))
+        folder.rename(project_name(deleted,read_project(folder)["name"],str(project_id)))

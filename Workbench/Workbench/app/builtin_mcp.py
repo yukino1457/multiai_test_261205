@@ -2,6 +2,7 @@
 import csv
 from contextlib import closing
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import sqlite3
@@ -79,7 +80,8 @@ def write_cell(file, sheet, cell, value):
         raise ValueError("需要单个单元格及文本、数字或布尔值。")
     bounds(cell)
     path=shared_file(file,".xlsx")
-    with closing(sqlite3.connect((ROOT.parent/"project.sqlite3").as_uri()+"?mode=rw",uri=True)) as lock:
+    database=Path(os.environ.get("WORKBENCH_PROJECT_DB",ROOT.parent/"project.sqlite3"))
+    with closing(sqlite3.connect(database.as_uri()+"?mode=rw",uri=True)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         original=path.stat()
         tmp=path.with_name(".edit-"+str(uuid4())+".xlsx")
@@ -104,9 +106,9 @@ def tool(fn, description, **params):
         "type":"object","properties":schema,"required":list(params),"additionalProperties":False}}
 
 
-FILE="共享目录中的相对文件名"
+FILE="当前工作目录中的相对文件名"
 TOOLS = {
-    "files":[tool(list_files,"列出项目共享文件"),tool(read_text,"读取 UTF-8 文本节选",file=FILE)],
+    "files":[tool(list_files,"列出当前工作目录中的文件"),tool(read_text,"读取 UTF-8 文本节选",file=FILE)],
     "csv":[tool(read_csv,"读取 CSV 的前 200 行、100 列",file=FILE)],
     "word":[tool(read_word,"读取 DOCX 文档正文",file=FILE)],
     "excel":[tool(sheets,"列出 XLSX 工作表",file=FILE),

@@ -1,3 +1,4 @@
+from storage_layout import project_dir, area, turn_dir
 from pathlib import Path
 import os
 import shutil
@@ -5,14 +6,14 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from projects import PROJECTS
 from resources import relative, LIMIT
 
 REPORT="任务成果.md"
 
 
 def folder(pid,tid):
-    root=PROJECTS/str(UUID(str(pid)))/"results"/str(UUID(str(tid)))
+    project=project_dir(pid)
+    root=turn_dir(project,area(project,"results"),tid,"任务")
     if root.resolve()!=root:
         raise ValueError("成果目录路径无效。")
     return root
@@ -45,7 +46,7 @@ def put(root,name,*,text=None,source=None,data=None,report=False,revise=False):
 
 
 def publish(pid,tid,name,destination=None):
-    shared=PROJECTS/str(UUID(str(pid)))/"shared"
+    shared=area(project_dir(pid),"shared")
     source=result_file(shared,name)
     if not source.is_file() or source.stat().st_size>LIMIT:
         raise ValueError("共享文件不存在或超过 64 MiB。")
