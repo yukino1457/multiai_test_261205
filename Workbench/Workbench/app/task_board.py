@@ -1,6 +1,7 @@
 from storage_layout import project_dir, submitted_name
 import json
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import Future
@@ -12,7 +13,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query, UploadFile, File, Form
 from io import BytesIO
 from knowledge import extract
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from activity import ActivityRoute, current, now, persist, record_exception, target
@@ -21,14 +22,26 @@ from projects import database, directory_lock, list_projects
 import task_results
 import task_report
 import task_space
+import task_api_log
 
 router=APIRouter(prefix="/api/projects/{project_id}/tasks/records",tags=["任务"],route_class=ActivityRoute)
-ROOTS="mode IN ('task','direct')"
+ROOTS="mode IN ('task','direct') AND deleted_at IS NULL"
 alerts_router=APIRouter(prefix="/api/task-alerts")
 STATUSES=("运行中","待派发","待确认","待补充资料","完成","中断","已取消","部分失败","失败")
 REWORK_REQUEST="追加联合返工轮数"
-SUMMARY="""rowid AS cursor,id,employee,actor,mode,time,started,ended,status,material_policy,
+SUMMARY="""rowid AS cursor,id,employee,actor,mode,time,started,ended,status,material_policy,paused,progress_calls,
            COALESCE(title,substr(prompt,1,64)) AS title"""
+
+
+def work_caption(text):
+    text=(text or "").strip()
+    heading=re.match(r"^【([^】]+)】",text)
+    if heading:
+        text=heading[1].split("｜")[0]
+    text=re.split(r"[\n。；]|前置任务交付结果|联合验收整改要求",text,maxsplit=1)[0].strip(" #：")
+    if not text or text.startswith(("{","[")):
+        return "处理分配的工单"
+    return text if len(text)<=38 else text[:37]+"…"
 
 
 def participants(db,eid,mode,revision=None):
@@ -86,6 +99,25 @@ def recover(db,pid):
         task_report.ensure(db,pid,row["id"])
 
 
+def assignment_rows(db,where,args=()):
+    rows=db.execute(f"""SELECT a.*, t.status AS root_status,t.employee AS manager
+        FROM task_assignments a JOIN staff_turns t ON t.id=a.root
+        WHERE t.deleted_at IS NULL AND {where} ORDER BY a.root,a.number""",args)
+    groups={}
+    for row in rows:
+        item=dict(row)
+        item["dependencies"]=json.loads(item["dependencies"])
+        groups.setdefault(item["root"],{})[item["number"]]=item
+    for group in groups.values():
+        for item in group.values():
+            item["waiting_for"]=[group[n]["caption"] for n in item["dependencies"] if group[n]["state"]!="完成"]
+            if item["state"] in ("排队中","执行中","返工中","等待前置整改") and item["root_status"] in ("中断","已取消"):
+                item["state"]=item["root_status"]
+            elif item["state"]=="排队中" and item["waiting_for"]:
+                item["state"]="等待前置成果"
+    return groups
+
+
 @router.get("")
 def board(project_id:UUID,status:str="",before:int|None=Query(None,ge=1)):
     if status and status not in STATUSES:
@@ -103,14 +135,28 @@ def board(project_id:UUID,status:str="",before:int|None=Query(None,ge=1)):
             filters.append("rowid<?")
             args.append(before)
         rows=db.execute(f"SELECT {SUMMARY} FROM staff_turns WHERE {' AND '.join(filters)} ORDER BY rowid DESC LIMIT 26",args).fetchall()
-        active=db.execute("""SELECT employee,actor,mode,phase,status,members,
-            COALESCE(title,substr(prompt,1,64)) AS title FROM staff_turns
-            WHERE mode IN ('task','direct','subtask') AND status IN ('运行中','待确认','待补充资料')""")
+        active=db.execute("""SELECT t.employee,t.actor,t.mode,t.phase,t.status,t.members,root.paused,
+            COALESCE(t.title,substr(t.prompt,1,64)) AS title FROM staff_turns t
+            JOIN staff_turns root ON root.id=COALESCE(t.parent_id,t.id)
+            WHERE t.mode IN ('task','direct','subtask') AND t.status IN ('运行中','待确认','待补充资料')""")
         activities={}
         waiting=set()
         for r in active:
-            activities[r["employee"]]={"name":r["actor"],"phase":{"待确认":"等待返工确认" if r["phase"]=="等待返工确认" else "等待权限确认","待补充资料":"等待用户补充资料"}.get(r["status"],r["phase"] or "正在执行"),"title":r["title"]}
+            activities[r["employee"]]={"name":r["actor"],"phase":{"待确认":"等待返工确认" if r["phase"]=="等待返工确认" else "等待权限确认","待补充资料":"等待用户补充资料"}.get(r["status"],r["phase"] or "正在执行"),"title":work_caption(r["title"])}
+            if r["paused"]:
+                activities[r["employee"]]["phase"]="已暂停" if r["paused"]==2 else "等待当前步骤返回后暂停"
             waiting.update(p["id"] for p in json.loads(r["members"] or "[]"))
+        for group in assignment_rows(db,"t.status='运行中'").values():
+            jobs=list(group.values())
+            lead=activities.get(jobs[0]["manager"])
+            if lead:
+                active_count=sum(j["state"] in ("执行中","返工中") for j in jobs)
+                blocked=sum(j["state"] in ("等待前置成果","等待前置整改") for j in jobs)
+                lead["summary"]=f"{active_count} 人执行中 · {blocked} 张工单等待前置 · {sum(j['state']=='完成' for j in jobs)}/{len(jobs)} 已完成"
+            for job in jobs:
+                if job["state"] in ("排队中","等待前置成果","等待前置整改"):
+                    activities.setdefault(job["employee"],{"phase":job["state"],"title":job["caption"],
+                        "summary":"等待："+"、".join(job["waiting_for"]) if job["waiting_for"] else ""})
         return {"counts":counts,"items":[dict(r) for r in rows[:25]],"more":len(rows)>25,
                 "activities":activities,"waiting":sorted(waiting-set(activities))}
 
@@ -136,6 +182,8 @@ def create(project_id:UUID,value:Draft):
         policy="shared" if value.shared_materials else "ask"
         old=db.execute("SELECT * FROM staff_turns WHERE id=?",(tid,)).fetchone()
         if old:
+            if old["deleted_at"]:
+                raise HTTPException(409,"此任务记录已删除，请重新创建。")
             if old["mode"] not in ("task","direct") or (old["employee"],old["title"],old["prompt"])!=(eid,title,text):
                 raise HTTPException(409,"任务标识已使用。")
             if old["status"]=="待派发" and old["material_policy"]!=policy:
@@ -151,14 +199,35 @@ def create(project_id:UUID,value:Draft):
         return {"id":tid,"status":"待派发"}
 
 
+@router.delete("/{tid}",summary="删除历史任务记录")
+def delete_record(project_id:UUID,tid:UUID):
+    with store(project_id) as db:
+        row=lookup(db,tid)
+        target(row["title"] or row["actor"])
+        if row["status"] not in ("完成","失败","部分失败","已取消","中断"):
+            raise HTTPException(409,"仅可删除已结束的任务记录。")
+        # Keep immutable snapshots for result paths, audit and independent retries.
+        db.execute("UPDATE staff_turns SET deleted_at=? WHERE id=? OR parent_id=?",(now(),str(tid),str(tid)))
+        db.execute("UPDATE task_alerts SET seen=1 WHERE task=?",(str(tid),))
+    return {"removed":True}
+
+
 @router.get("/{tid}")
-def detail(project_id:UUID,tid:UUID):
+def detail(project_id:UUID,tid:UUID,compact:bool=False):
     with store(project_id) as db:
         recover(db,project_id)
         record=turn(lookup(db,tid))
+        record["has_api_log"]=task_api_log.location(project_id,tid).is_file()
         record["collaboration_files"]=task_space.list_files(task_space.space(project_id,tid))
         record["members"]=json.loads(record["members"] or "[]")
-        record["children"]=[turn(r) for r in db.execute("SELECT * FROM staff_turns WHERE parent_id=? ORDER BY rowid",(str(tid),))]
+        record["assignments"]=list(assignment_rows(db,"a.root=?",(str(tid),)).get(str(tid),{}).values())
+        if compact:
+            record["children"]=[dict(r) for r in db.execute("""SELECT id,actor,status,title,started,ended,retry_of,work_order,
+                deliveries,phase,substr(issue_reason,1,180) AS issue_reason FROM staff_turns WHERE parent_id=? ORDER BY rowid""",(str(tid),))]
+        else:
+            record["children"]=[turn(r) for r in db.execute("SELECT * FROM staff_turns WHERE parent_id=? ORDER BY rowid",(str(tid),))]
+        for child in record["children"]:
+            child["caption"]=work_caption(child["title"] or child.get("prompt"))
         for item in [record,*record["children"]]:
             item["deliveries"]=json.loads(item["deliveries"] or "[]")
         if record["deliveries"]:
@@ -174,6 +243,29 @@ def detail(project_id:UUID,tid:UUID):
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='task_messages'").fetchone():
             record["messages"]=[dict(r) for r in db.execute("SELECT time,speaker,body FROM task_messages WHERE task=? ORDER BY id",(str(tid),))]
         return record
+
+
+@router.get("/{tid}/api-log",summary="下载任务模型调用记录")
+def api_log(project_id:UUID,tid:UUID):
+    with store(project_id) as db:
+        lookup(db,tid)
+        path=task_api_log.location(project_id,tid)
+        if not path.is_file():
+            raise HTTPException(404,"本次执行尚无模型调用流水。")
+        source=path.open("rb")
+        length=os.fstat(source.fileno()).st_size
+    def chunks():
+        with source:
+            remaining=length
+            while remaining:
+                data=source.read(min(remaining,64*1024))
+                if not data:
+                    break
+                remaining-=len(data)
+                yield data
+    return StreamingResponse(chunks(),media_type="application/x-ndjson",headers={
+        "Content-Disposition":f'attachment; filename="task-{tid}-api.jsonl"',
+        "Content-Length":str(length),"Cache-Control":"no-store"})
 
 
 def record_message(db,tid,speaker,body):
@@ -275,6 +367,25 @@ def cancel(project_id:UUID,tid:UUID):
 
 class Decision(BaseModel):
     allow:bool
+
+
+class PauseChoice(BaseModel):
+    paused:bool
+
+
+@router.post("/{tid}/pause",summary="暂停或继续任务")
+def pause_task(project_id:UUID,tid:UUID,value:PauseChoice):
+    with store(project_id) as db:
+        recover(db,project_id)
+        row=lookup(db,tid)
+        if row["status"]!="运行中" or row["progress_calls"] is None:
+            raise HTTPException(409,"仅新版正在执行的任务支持暂停或继续。")
+        if bool(row["paused"])!=value.paused:
+            db.execute("UPDATE staff_turns SET paused=? WHERE id=?",(int(value.paused),str(tid)))
+            db.execute("UPDATE staff_turns SET paused=0 WHERE parent_id=? AND paused!=0",(str(tid),))
+            record_message(db,str(tid),"用户暂停任务" if value.paused else "用户继续任务",
+                           "当前步骤返回后暂停。" if value.paused else "继续本次执行。")
+        return {"paused":value.paused}
 
 
 @router.post("/{tid}/permissions/{aid}",summary="处理任务权限申请")
@@ -447,7 +558,8 @@ def notifications():
                     continue
                 recover(db,pid)
                 rows=db.execute("""SELECT a.id,a.task,a.title,a.status,a.reason FROM task_alerts a
-                    JOIN staff_turns t ON t.id=a.task WHERE a.seen=0 AND (a.status NOT IN ('待确认','待补充资料') OR
+                    JOIN staff_turns t ON t.id=a.task WHERE a.seen=0
+                    AND (a.status!='进度提醒' OR t.status='运行中') AND (a.status NOT IN ('待确认','待补充资料') OR
                     (t.status=a.status AND a.id=(SELECT max(id) FROM task_alerts WHERE task=a.task)))
                     ORDER BY a.id LIMIT 8""")
                 alerts.extend({**dict(r),"project":pid,"project_name":project["name"]} for r in rows)

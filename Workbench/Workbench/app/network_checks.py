@@ -3,8 +3,10 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from time import monotonic, sleep
 from uuid import uuid4
+from threading import Lock
 
 import httpx
+import task_api_log
 
 from activity import diagnostic, now
 from diagnostics import context, exception_fields, metadata, scrub
@@ -13,8 +15,30 @@ TRANSIENT_STATUS={408,425,429,500,502,503,504,524}
 NETWORK_ERRORS=(httpx.TimeoutException,httpx.NetworkError,httpx.ProxyError,httpx.RemoteProtocolError,TimeoutError)
 
 
+class ConnectionCooldowns:
+    """Share service backoff within one managed run, without serializing healthy calls."""
+    def __init__(self):
+        self.until={}
+        self.lock=Lock()
+
+    def defer(self,key,seconds):
+        with self.lock:
+            self.until[key]=max(self.until.get(key,0),monotonic()+seconds)
+
+    def wait(self,key,guard):
+        while True:
+            with self.lock:
+                remaining=self.until.get(key,0)-monotonic()
+            if remaining<=0:
+                return
+            guard()
+            sleep(min(1,remaining))
+
+
 class CallFailure(ValueError):
-    pass
+    def __init__(self,message,retry_after=None):
+        super().__init__(message)
+        self.retry_after=retry_after
 
 
 def response_fields(response):
@@ -68,12 +92,20 @@ class NetworkCall:
             payload["finding"]="建立网络连接时失败，请结合异常链检查域名、代理和 TLS。"
         elif response is not None and exc and response.is_success:
             payload["finding"]="已收到 HTTP 成功状态，请核对返回正文的错误对象、字段和接口协议。"
-        diagnostic(self.category,self.operation,summary+" · "+self.id,payload,success=exc is None,secrets=self.secrets)
+        if self.category=="ai":
+            task_api_log.append("响应" if exc is None else "调用异常",
+                                {k:v for k,v in payload.items() if k!="request"},self.secrets)
+        if exc is not None or attempt>1:
+            diagnostic(self.category,self.operation,summary+" · "+self.id,payload,success=exc is None,secrets=self.secrets)
 
     def failure(self,attempt,start,response,exc):
         status=response.status_code if response is not None else None
         transient=isinstance(exc,NETWORK_ERRORS) or status in TRANSIENT_STATUS or getattr(exc,"retryable",False)
         delay=retry_delay(response)
+        ctx=context.get()
+        cooldowns=ctx.get("_team_backoff")
+        if self.category=="ai" and cooldowns and status in (429,503) and ctx.get("_connection_id"):
+            cooldowns.defer(ctx["_connection_id"],delay)
         if isinstance(exc,httpx.TimeoutException):
             phase={httpx.ReadTimeout:"读取响应",httpx.ConnectTimeout:"建立连接",httpx.WriteTimeout:"发送请求",httpx.PoolTimeout:"等待连接池"}.get(type(exc),"网络请求")
             reason=f"{phase}超时（{type(exc).__name__}）"
@@ -95,10 +127,11 @@ class NetworkCall:
         else:
             decision="请求或响应需要修正"
         summary=f"第 {attempt} 次 · {reason} · {decision}"
-        self.report(attempt,start,response,exc,summary,decision,delay if again else None)
+        requested=delay if transient and response is not None and "retry-after" in response.headers else None
+        self.report(attempt,start,response,exc,summary,decision,delay if again else requested)
         if again:
             return delay
-        raise CallFailure(scrub(reason,self.secrets)+f"\n{decision}。诊断编号 {self.id}") from exc
+        raise CallFailure(scrub(reason,self.secrets)+f"\n{decision}。诊断编号 {self.id}",requested) from exc
 
     def guard(self):
         guard=context.get().get("before_retry")
@@ -113,10 +146,13 @@ class NetworkCall:
     def recovered(self,attempt,start,response):
         if attempt==2:
             self.report(attempt,start,response,None,"第 2 次 · 自动重试成功","继续原任务")
+        elif self.category=="ai" and context.get().get("task_id"):
+            self.report(attempt,start,response,None,"已收到模型回复","响应解析成功")
 
 
 def checked_http(call,send,decode):
     for attempt in (1,2):
+        call.attempt=attempt
         response=None
         start=monotonic()
         try:

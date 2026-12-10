@@ -51,6 +51,18 @@ def store(pid):
             trace TEXT NOT NULL DEFAULT '[]')""")
         db.execute("CREATE INDEX IF NOT EXISTS staff_history ON staff_turns(employee,time)")
         columns={r["name"] for r in db.execute("PRAGMA table_info(staff_turns)")}
+        if "work_order" not in columns:
+            db.execute("ALTER TABLE staff_turns ADD COLUMN work_order INTEGER")
+        db.execute("""CREATE TABLE IF NOT EXISTS task_assignments (
+            root TEXT NOT NULL, number INTEGER NOT NULL, employee TEXT NOT NULL, caption TEXT NOT NULL,
+            dependencies TEXT NOT NULL, state TEXT NOT NULL, round INTEGER NOT NULL,
+            PRIMARY KEY(root,number))""")
+        if "deleted_at" not in columns:
+            db.execute("ALTER TABLE staff_turns ADD COLUMN deleted_at TEXT")
+        if "progress_calls" not in columns:
+            db.execute("ALTER TABLE staff_turns ADD COLUMN progress_calls INTEGER")
+        if "paused" not in columns:
+            db.execute("ALTER TABLE staff_turns ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
         if "material_policy" not in columns:
             db.execute("ALTER TABLE staff_turns ADD COLUMN material_policy TEXT NOT NULL DEFAULT 'ask'")
         for column in ("parent_id","title","actor","members","started","ended","phase","issue_reason","deliveries","retry_of"):
@@ -109,6 +121,11 @@ def employee(db, eid):
     return unpack(row)
 
 
+class EmployeeBusy(HTTPException):
+    def __init__(self):
+        super().__init__(409,"该员工正在执行任务，请在完成后重试。")
+
+
 @contextmanager
 def exclusive(pid, eid):
     # SQLite releases this per-employee lock if the process exits mid-conversation.
@@ -117,7 +134,7 @@ def exclusive(pid, eid):
         try:
             lock.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as exc:
-            raise HTTPException(409, "该员工正在执行任务，请在完成后重试。") from exc
+            raise EmployeeBusy() from exc
         yield
 
 
@@ -127,8 +144,8 @@ def save(db, pid, eid, value, *, new):
     target(config["name"])
     if not config["name"]:
         raise HTTPException(422, "请填写员工名称。")
-    if new and db.execute("SELECT COUNT(*) FROM staff").fetchone()[0]>=7:
-        raise HTTPException(409, "每个项目最多可有 7 名员工。")
+    if new and db.execute("SELECT COUNT(*) FROM staff").fetchone()[0]>=30:
+        raise HTTPException(409, "每个项目最多可有 30 名员工。")
     if not db.execute("SELECT 1 FROM connections WHERE id=?", (str(value.connection),)).fetchone():
         raise HTTPException(422, "请选择本项目的模型连接。")
     for sid in value.skills:
@@ -205,7 +222,7 @@ def history_for(project_id, eid, mode):
             except HTTPException as exc:
                 if exc.status_code!=409:
                     raise
-        rows = db.execute("SELECT * FROM staff_turns WHERE employee=? AND mode=? ORDER BY time DESC LIMIT 50",scope)
+        rows = db.execute("SELECT * FROM staff_turns WHERE employee=? AND mode=? AND deleted_at IS NULL ORDER BY time DESC LIMIT 50",scope)
         return [turn(r) for r in rows][::-1]
 
 
@@ -319,6 +336,8 @@ def submit(project_id, eid, value, mode,revision=None):
         target(person["name"])
         old = db.execute("SELECT * FROM staff_turns WHERE id=?",(str(value.id),)).fetchone()
         if old:
+            if old["deleted_at"]:
+                raise HTTPException(404,"任务记录已删除。")
             if old["employee"]!=str(eid) or old["prompt"]!=text or old["mode"]!=mode:
                 raise HTTPException(409, "消息标识已使用。")
             return turn(old)

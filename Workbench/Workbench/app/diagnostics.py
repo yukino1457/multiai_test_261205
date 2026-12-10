@@ -34,29 +34,30 @@ def scrub(text,secrets=()):
     return re.sub(r"\bsk-[A-Za-z0-9_-]{8,}",MASK,text)
 
 
-def snapshot(value,secrets=()):
+def snapshot(value,secrets=(),*,full=False):
     if isinstance(value,dict):
         result={}
         for key,item in value.items():
             name=scrub(key,secrets)
-            if SECRET.search(str(key)):
+            if SECRET.search(str(key)) or key in ("reasoning_content","thinking","encrypted_content","redacted_thinking") or (
+                    value.get("type") in ("thinking","redacted_thinking","reasoning") and key in ("data","text","content","summary")):
                 result[name]=MASK
             elif key in ("data","file_data","b64_json") and isinstance(item,str) and (
                     key!="data" or value.get("type")=="base64" or "media_type" in value):
                 result[name]=f"[附件内容省略，{len(item)} 字符]"
             else:
-                result[name]=snapshot(item,secrets)
+                result[name]=snapshot(item,secrets,full=full)
         return result
     if isinstance(value,(list,tuple)):
-        items=[snapshot(v,secrets) for v in value[:256]]
-        if len(value)>256:
+        items=[snapshot(v,secrets,full=full) for v in (value if full else value[:256])]
+        if not full and len(value)>256:
             items.append(f"[其余 {len(value)-256} 项省略]")
         return items
     if isinstance(value,str):
         if value.startswith("data:") and ";base64," in value[:150]:
             return f"[附件内容省略，{len(value)} 字符]"
-        text=scrub(value,secrets)
-        return text if len(text)<=16384 else text[:16384]+f"…[省略 {len(text)-16384} 字符]"
+        text=scrub(re.sub(r"(?is)<(think|reasoning)>.*?(?:</\1>|$)",MASK,value),secrets)
+        return text if full or len(text)<=16384 else text[:16384]+f"…[省略 {len(text)-16384} 字符]"
     if value is None or isinstance(value,(bool,int,float)):
         return value
     return scrub(value,secrets)

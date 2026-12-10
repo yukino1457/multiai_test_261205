@@ -112,7 +112,7 @@ def options(project_id:UUID,previous:UUID|None=None):
         saved=[]
         results=[]
         if previous:
-            row=db.execute("SELECT status FROM staff_turns WHERE id=? AND mode IN ('direct','task')",(str(previous),)).fetchone()
+            row=db.execute("SELECT status FROM staff_turns WHERE id=? AND deleted_at IS NULL AND mode IN ('direct','task')",(str(previous),)).fetchone()
             if not row:
                 raise HTTPException(404,"任务不存在。")
             saved=[r[0] for r in db.execute("SELECT name FROM task_input_files WHERE task=? ORDER BY name",(str(previous),))]
@@ -146,7 +146,7 @@ class Promotion(BaseModel):
 @router.get("/{tid}/file")
 def download_collaboration_file(project_id:UUID,tid:UUID,name:str):
     with store(project_id) as db:
-        if not db.execute("SELECT 1 FROM staff_turns WHERE id=? AND mode IN ('task','direct')",(str(tid),)).fetchone():
+        if not db.execute("SELECT 1 FROM staff_turns WHERE id=? AND deleted_at IS NULL AND mode IN ('task','direct')",(str(tid),)).fetchone():
             raise HTTPException(404,"任务不存在。")
         path=shared_path(space(project_id,tid),name)
         return FileResponse(path,filename=path.name,media_type="application/octet-stream")
@@ -155,7 +155,7 @@ def download_collaboration_file(project_id:UUID,tid:UUID,name:str):
 @router.post("/{tid}/promote",summary="将任务成果收入共享知识库")
 def promote(project_id:UUID,tid:UUID,value:Promotion):
     with store(project_id) as db:
-        row=db.execute("SELECT status FROM staff_turns WHERE id=? AND mode IN ('direct','task')",(str(tid),)).fetchone()
+        row=db.execute("SELECT status FROM staff_turns WHERE id=? AND deleted_at IS NULL AND mode IN ('direct','task')",(str(tid),)).fetchone()
         if not row or row["status"] not in ("完成","部分失败","失败","中断","已取消"):
             raise HTTPException(409,"任务结束后才可将成果入库。")
         source=shared_path(task_results.folder(project_id,tid),value.file)

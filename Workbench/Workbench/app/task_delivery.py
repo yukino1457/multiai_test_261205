@@ -124,7 +124,7 @@ def workbook(dest,name,sheets,weather=None):
             book.close()
 
 
-TEXT_FORMATS={".md",".txt",".csv",".json",".py",".scad",".xml",".yaml",".yml",".html",".css",".js",".ts",".toml",".log",".svg",".c",".h",".cpp",".rs"}
+TEXT_FORMATS={".lua",".md",".txt",".csv",".json",".py",".scad",".xml",".yaml",".yml",".html",".css",".js",".ts",".toml",".log",".svg",".c",".h",".cpp",".rs"}
 
 
 def read_section(path,offset=0):

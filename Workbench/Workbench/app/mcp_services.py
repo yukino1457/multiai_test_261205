@@ -11,7 +11,7 @@ import sys
 from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -24,17 +24,6 @@ from network_checks import NetworkCall, CallFailure
 router = APIRouter(prefix="/api/projects/{project_id}/mcp", tags=["MCP 管理"], route_class=ActivityRoute)
 VERSION = "2025-06-18"
 BUILTIN = "workbench:python"
-# A missing URL denotes an adapter included in both portable runtimes.
-PRESETS = {
-    "excel": ("Excel 工作簿", "读写当前工作目录中的 .xlsx 单元格", None),
-    "files": ("共享文件系统", "列出当前工作目录的文件，读取文本", None),
-    "word": ("Word 文档", "读取当前工作目录中的 .docx 正文", None),
-    "csv": ("CSV 表格", "预览当前工作目录中的 CSV 行列", None),
-    "fusion": ("Autodesk Fusion", "需打开 Fusion 并启用本地 MCP 服务", "http://127.0.0.1:27182/mcp"),
-    "github": ("GitHub", "需在编辑中填写 GitHub 访问令牌", "https://api.githubcopilot.com/mcp/"),
-    "learn": ("Microsoft Learn", "联网查询微软官方技术文档", "https://learn.microsoft.com/api/mcp"),
-    "context7": ("Context7", "联网查询软件库文档，可配置 API Key", "https://mcp.context7.com/mcp"),
-}
 
 
 class Service(BaseModel):
@@ -101,8 +90,8 @@ def fields(value, previous=None):
         if not valid:
             raise HTTPException(422, "请输入 HTTPS 地址，或本机 HTTP 地址。请用请求头填写凭据。")
     elif address == BUILTIN:
-        if len(value.args) != 1 or value.args[0] not in PRESETS or PRESETS[value.args[0]][2] is not None:
-            raise HTTPException(422, "未知的内置适配器。")
+        if not previous or previous["address"] != BUILTIN or value.args != json.loads(previous["args"]):
+            raise HTTPException(422, "新服务请填写本机 MCP 适配器路径。")
     elif not Path(address).is_absolute() or Path(address).suffix.lower() in (".bat", ".cmd"):
         raise HTTPException(422, "请输入本机可执行程序的绝对路径；Windows 可使用 node.exe 或 python.exe。")
     secrets = value.credentials
@@ -132,26 +121,6 @@ def add(project_id: UUID, value: Service):
         sid = str(uuid4())
         db.execute("INSERT INTO mcp_services VALUES(?,?,?,?,?,?,?,'未测试','[]',1)",(sid,*fields(value)))
         return {"id":sid}
-
-
-@router.get("/presets")
-def presets(project_id: UUID):
-    return [{"key":key, "id":str(uuid5(project_id,key)), "name":name, "hint":hint, "builtin":url is None}
-            for key,(name,hint,url) in PRESETS.items()]
-
-
-@router.post("/presets/{key}", summary="添加预设服务")
-def add_preset(project_id: UUID, key: str):
-    if key not in PRESETS:
-        raise HTTPException(404, "预设不存在。")
-    name, _, url = PRESETS[key]
-    target(name)
-    sid = str(uuid5(project_id,key))
-    value = Service(name=name, transport="http" if url else "stdio",
-                    address=url or BUILTIN, args=[] if url else [key])
-    with store(project_id) as db:
-        db.execute("INSERT OR IGNORE INTO mcp_services VALUES(?,?,?,?,?,?,?,'未测试','[]',1)",(sid,*fields(value)))
-    return {"id":sid}
 
 
 @router.put("/{sid}", summary="编辑 MCP 服务")

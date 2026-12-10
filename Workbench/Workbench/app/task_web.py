@@ -135,11 +135,14 @@ def read_public(url, offset):
     final = str(response.request.url)
     kind = response.headers.get("content-type","").lower()
     links = []
+    pages = []
     if response.content.startswith(b"%PDF-"):
         reader = PdfReader(BytesIO(response.content))
         parts, count = [], 0
-        for page in reader.pages:
+        for number,page in enumerate(reader.pages,1):
             part = (page.extract_text() or "")+"\n"
+            if count < offset+PAGE and count+len(part)>offset:
+                pages.append(number)
             parts.append(part)
             count += len(part)
             if count > offset+PAGE:
@@ -163,4 +166,5 @@ def read_public(url, offset):
     if not chunk.strip():
         raise ValueError("此位置没有可提取的正文，请尝试其他位置或来源。")
     return {"网址":final,"读取时间":datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "正文":chunk,"下次起点":offset+PAGE if len(text)>offset+PAGE else None,"页面链接":links[:18]}
+            "正文":chunk,"下次起点":offset+PAGE if len(text)>offset+PAGE else None,"页面链接":links[:18],
+            **({"PDF文件页码":[pages[0],pages[-1]]} if pages else {})}

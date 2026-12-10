@@ -13,11 +13,11 @@ def main():
     execute = lua.eval(b"""function(source, data)
         local env = {input=data, math=math, string=string, table=table, utf8=utf8,
             tonumber=tonumber, tostring=tostring, type=type, pairs=pairs, ipairs=ipairs,
-            next=next, select=select, assert=assert, error=error}
+            next=next, select=select, assert=assert, error=error, pcall=pcall}
         local f, msg = load(source, "task", "t", env)
         if not f then error(msg) end
         local result = f()
-        assert(type(result) == "string" or type(result) == "number", "return a string or number")
+        assert(type(result) == "string" or type(result) == "number", "use return to output a string or number")
         result = tostring(result)
         assert(#result <= 4194304, "output exceeds 4 MiB")
         return result

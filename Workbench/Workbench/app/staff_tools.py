@@ -9,7 +9,7 @@ import httpx
 
 from mcp_services import BUILTIN, DiscoveryError, inspect_service
 from activity import diagnostic, record_exception
-from diagnostics import scrub
+from diagnostics import context, scrub
 from resources import list_files, preview, relative, resource_dir, shared, shared_path
 from staff import store
 from knowledge import extract, search
@@ -31,6 +31,16 @@ def text_argument(args, key):
     if not isinstance(value,str):
         raise ValueError(f"参数 {key} 应为文本。")
     return value
+
+
+def next_handoff(root,name):
+    original=task_results.result_file(root,name)
+    candidate=original
+    version=1
+    while candidate.exists():
+        version+=1
+        candidate=original.with_name(f"{original.stem}（{version}）{original.suffix}")
+    return candidate.relative_to(root).as_posix()
 
 
 def skill_text(pid, person, args):
@@ -70,6 +80,7 @@ class EmployeeTools:
         self.note = note
         self.destination=destination
         self.request=request
+        self.version_handoffs=context.get().get("work_order") is not None
         self.sources=[]
         self.forecast=None
         self.material=None
@@ -87,8 +98,10 @@ class EmployeeTools:
             self.catalog["request_material"]=spec("仅在任务明确依赖用户独有的未提供资料时索取，公开事实自行查证",reference="原始任务中明确指向用户私有输入的原文",reason="缺少的私有资料及用途")
             self.catalog["search_web"]=spec("搜索公开网页，使用公开主题关键词，返回候选来源",query="简明检索词")
             self.catalog["read_web"]=spec("读取公开网页、文本或 PDF 原文，返回来源、正文和相关链接",url="公开网址",offset="起始字符，首次填 0")
+            self.catalog["find_result_text"]=spec("按接口号、版本号或关键词定位本人工作文档中的行号、起点和节选，用于整改或跨文件核对。",file="个人工作目录中的文本文件",query="要查找的原文片段")
             self.catalog["read_result_text"]=spec("分段检查本任务已生成的文本文件",file="工作区文件名",offset="起始字符，首次填 0")
-            self.catalog["run_task_script"]=spec("自行编写并执行 Lua 5.4 计算或文件转换，无需 MCP。可使用 math/string/table/utf8，input 为输入文件字节，return 输出文本、数值或字节串",program="Lua 代码",input_file="本任务输入文件名，无则空串",output_file="本任务输出文件名，空串则直接返回结果")
+            self.catalog["run_task_script"]=spec("执行 Lua 5.4 计算或文件转换。可用 math/string/table/utf8，通过 input 读取字节，用 return 输出结果。环境未提供 print、io、setmetatable。数字 0 在 Lua 中为真，0/1 信号请显式比较 value == 1，并分别测试两种输入。",program="Lua 代码",input_file="本任务输入文件名，无则空串",output_file="本任务输出文件名，空串则直接返回结果")
+            self.catalog["run_saved_lua"]=spec("在同一隔离环境直接运行工作目录里保存的 .lua 源文件。用 return 返回输出，无需 load 或复制源码。",file="已有 .lua 文件",input_file="可选数据文件，无则空串",output_file="输出文件，无则空串")
             self.catalog["get_forecast"]=spec("从 Open-Meteo 查询实时逐日天气，核对返回地点",city="城市名",country="两位国家代码",days="1 到 16 天")
             self.catalog["create_xlsx"]=spec("在本任务工作区创建 Excel 工作簿，无需共享权限",file=".xlsx 文件名")
             schema=self.catalog["create_xlsx"]["inputSchema"]
@@ -101,7 +114,8 @@ class EmployeeTools:
         if root and person["create"]:
             self.catalog["create_shared"]=spec("在本任务团队交接目录中新建文本",file="相对文件名",content="完整正文")
         if root and person["edit"]:
-            self.catalog["edit_shared"]=spec("修改本任务团队交接目录中的文本",file="交接目录内相对文件名",content="完整正文")
+            description="修订交接文本并返回新版的独立路径，将此路径交给下游" if self.version_handoffs else "修改本任务团队交接目录中的文本"
+            self.catalog["edit_shared"]=spec(description,file="交接目录内相对文件名",content="完整正文")
         if person["skills"]:
             self.catalog["read_skill"] = spec("分段读取获授权 Skill 的文本文件",skill="Skill ID",file="如 SKILL.md",offset="起始字符，首次填 0")
         services=list(person["services"])
@@ -176,11 +190,32 @@ class EmployeeTools:
             return rows
         if key=="read_web":
             result=task_web.read_public(text_argument(args,"url"),int(args.get("offset",0)))
-            self.sources.append({k:result[k] for k in ("网址","读取时间")}|{"原文节选":result["正文"][:1200]})
+            self.sources.append({k:result[k] for k in ("网址","读取时间","PDF文件页码") if k in result}|{"原文节选":result["正文"][:1200]})
             self.note("已读取公开来源",result["网址"])
             return result
+        if key=="find_result_text":
+            path=task_results.result_file(self.destination,text_argument(args,"file"))
+            query=text_argument(args,"query").strip()
+            if not query or path.suffix.lower() not in task_delivery.TEXT_FORMATS or not path.is_file():
+                raise ValueError("请提供存在的工作区文本文件和非空关键词。")
+            hits=[]
+            offset=0
+            with path.open(encoding="utf-8-sig",errors="replace") as stream:
+                for number,line in enumerate(stream,1):
+                    at=line.find(query)
+                    if at>=0:
+                        hits.append({"行号":number,"起点":offset+at,"节选":line[max(0,at-100):at+240].strip()})
+                        if len(hits)==12:
+                            break
+                    offset+=len(line)
+            return {"前12条匹配行":hits}
         if key=="read_result_text":
             return task_delivery.read_section(task_results.result_file(self.destination,text_argument(args,"file")),int(args.get("offset",0)))
+        if key=="run_saved_lua":
+            source=task_results.result_file(self.destination,text_argument(args,"file"))
+            if source.suffix.lower()!=".lua" or not source.is_file() or source.stat().st_size>192000:
+                raise ValueError("请选择个人工作目录内不超过 48000 字符的 .lua 源文件。")
+            return transform(self.destination,source.read_text(encoding="utf-8-sig"),args.get("input_file",""),args.get("output_file",""))
         if key=="run_task_script":
             return transform(self.destination,text_argument(args,"program"),args.get("input_file",""),args.get("output_file",""))
         if key=="get_forecast":
@@ -203,7 +238,7 @@ class EmployeeTools:
         if key=="save_result_text":
             name=text_argument(args,"file")
             if Path(name).suffix.lower() not in task_delivery.TEXT_FORMATS:
-                raise ValueError("此工具仅支持文本格式，二进制文件请使用对应工具生成后导出。")
+                raise ValueError("该扩展名不能用文本工具保存。Lua 源码用 .lua，工作簿请用 create_xlsx。")
             with store(self.pid):
                 return task_results.put(self.destination,name,text=text_argument(args,"content"),revise=True)
         if key=="suggest_reference":
@@ -222,19 +257,17 @@ class EmployeeTools:
                 name=text_argument(args,"file")
                 if key=="submit_task_file":
                     source=shared_path(self.destination,name)
-                    handoff=task_results.result_file(root,"团队交接/"+self.destination.name+"/"+name)
-                    handoff.parent.mkdir(parents=True,exist_ok=True)
-                    version=1
-                    dest=handoff
-                    while dest.exists():
-                        version+=1
-                        dest=handoff.with_name(f"{handoff.stem}（{version}）{handoff.suffix}")
-                    return task_results.put(root,dest.relative_to(root).as_posix(),source=source)
+                    return task_results.put(root,next_handoff(root,"团队交接/"+self.destination.name+"/"+name),source=source)
                 if key in ("create_shared","edit_shared"):
                     handoff=task_results.result_file(root,"团队交接/"+name)
                     if key=="edit_shared" and not handoff.is_file():
                         raise ValueError("待编辑的交接文件不存在。")
+                    if key=="edit_shared" and self.version_handoffs:
+                        return task_results.put(root,next_handoff(root,"团队交接/"+name),text=text_argument(args,"content"))
                     return task_results.put(root,"团队交接/"+name,text=text_argument(args,"content"),revise=key=="edit_shared")
+                if key=="read_task_file" and not task_results.result_file(root,name).is_file():
+                    matches=[f["path"] for f in list_files(root) if Path(f["path"]).name==Path(name).name]
+                    raise ValueError("协作区没有该文件。"+("同名文件："+str(matches[:6]) if matches else "用 list_task_files 查询完整路径；个人草稿用 read_result_text。"))
                 source=shared_path(root,name)
                 if key=="copy_task_file":
                     return task_results.put(self.destination,text_argument(args,"name"),source=source)

@@ -273,10 +273,12 @@ def probe(row):
 
 
 def post_model(call,base,body,headers,timeout):
+    from task_api_log import append
     local=urlsplit(base).hostname in {"localhost","127.0.0.1","::1"}
     with httpx.Client(timeout=timeout,trust_env=not local,follow_redirects=False) as client:
         request=client.build_request("POST",base,json=body,headers=headers)
         call.request["headers"]=dict(request.headers)
+        append("请求",{"call_id":call.id,"attempt":call.attempt,"request":call.request},call.secrets)
         response=client.send(request,stream=True)
         try:
             response.read()
@@ -293,6 +295,10 @@ def request_model(api_key, base, protocol, body, headers):
     call=NetworkCall("ai","模型接口自检",{"method":"POST","url":base,"headers":headers,"body":body,
                      "timeout_seconds":timeout.as_dict()},secrets=(api_key,))
     def send():
+        ctx=context.get()
+        cooldowns=ctx.get("_team_backoff")
+        if cooldowns and ctx.get("_connection_id"):
+            cooldowns.wait(ctx["_connection_id"],call.guard)
         return post_model(call,base,body,headers,timeout)
     def decode(response):
         if not response.is_success:
@@ -322,6 +328,9 @@ def request_model(api_key, base, protocol, body, headers):
     try:
         return True,checked_http(call,send,decode)
     except CallFailure as exc:
+        hint=context.get().get("_model_retry")
+        if hint is not None and exc.retry_after is not None:
+            hint["seconds"]=exc.retry_after
         return False,str(exc)
 
 
